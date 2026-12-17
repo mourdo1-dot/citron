@@ -16,6 +16,7 @@ module Citron
       def rounds_seen = @rounds
 
       def initialize
+        @fast_start = ENV['CITRON_DFLASH2_FAST_START'] == '1'
         @hits = Array.new(8,0.0)
         @seen = Array.new(8,0.0)
         @cost = Array.new(8)
@@ -44,6 +45,12 @@ module Citron
 
       def observe(accepted,seconds)
         n = @selected.size
+        # A cache page migration can add 200+ ms to one 15-30 ms round.
+        # Avoid permanently pricing that width out of the adaptive search.
+        # Only the scheduler estimate is bounded. Timings retain the full cost.
+        if @fast_start && @unit
+          seconds = [seconds, [0.080, cost(n) * 3].max].min
+        end
         unit = seconds/RELATIVE_COST.fetch(n)
         @unit = @unit ? 0.9*@unit+0.1*unit : unit
         @cost[n] = 0.8*cost(n)+0.2*seconds
@@ -83,6 +90,7 @@ module Citron
 
       def initialize
         @force = ENV['CITRON_DFLASH2_FORCE']
+        @fast_start = ENV['CITRON_DFLASH2_FAST_START'] == '1'
         @draft_tokens = @draft_seconds = @plain_tokens = @plain_seconds = 0.0
         @plain_run = @draft_run = @probe = 0
         @probe_every = PROBE_EVERY
@@ -98,6 +106,24 @@ module Citron
         @probe_every = PROBE_EVERY
         @probing = false
         @warm = [@warm, 2].max
+        phase_change
+      end
+
+      # A change in the kind of text can invalidate the preceding drafting
+      # rate. Only committed delimiters and past timings trigger a new probe.
+      def phase_change
+        @new_phase = true if @fast_start && plain_rate && draft_rate && draft_rate < plain_rate
+      end
+
+      def refresh_probe
+        @draft_tokens *= 0.20
+        @draft_seconds *= 0.20
+        @probe_every = PROBE_EVERY
+        @plain_run = @draft_run = 0
+        @probing = false
+        @measure = 0 if plain_rate
+        @probe = PROBE_ROUNDS
+        @new_phase = false
       end
 
       def draft_rate = @draft_seconds.positive? ? @draft_tokens / @draft_seconds : nil
@@ -107,6 +133,7 @@ module Citron
       def plain?
         return true if @force == 'plain'
         return false if @force == 'draft'
+        refresh_probe if @new_phase
         return false if @warm.positive? || @probe.positive?
         return true if @measure.positive?
         draft, plain = draft_rate, plain_rate
@@ -136,6 +163,9 @@ module Citron
         @probe -= 1 if @probe.positive?
         @draft_run += 1
         @plain_run = 0
+        # Temporary residency trades stall both paths. Do not mistake one for
+        # a permanent slowdown when deciding whether to switch.
+        seconds = [seconds, [0.080, 3 * tokens / draft_rate].max].min if @fast_start && draft_rate
         @draft_tokens = DRAFT_KEEP * @draft_tokens + tokens
         @draft_seconds = DRAFT_KEEP * @draft_seconds + [seconds, 1e-6].max
       end
@@ -144,6 +174,7 @@ module Citron
         @measure -= 1 if @measure.positive?
         @plain_run += 1
         @draft_run = 0
+        seconds = [seconds, [0.050, 3 / plain_rate].max].min if @fast_start && plain_rate
         @plain_tokens = PLAIN_KEEP * @plain_tokens + 1
         @plain_seconds = PLAIN_KEEP * @plain_seconds + [seconds, 1e-6].max
       end
@@ -216,7 +247,7 @@ module Citron
         break false if Vocab.eog?(vocab,id)
         yield id
         emitted += 1
-        marks[emitted] = Process.clock_gettime(Process::CLOCK_MONOTONIC) if emitted == 500 || emitted == 2000
+        marks[emitted] = Process.clock_gettime(Process::CLOCK_MONOTONIC) if emitted == 128 || emitted == 500 || emitted == 2000
         emitted<limit
       end
       unless ENV['CITRON_DFLASH2_SWITCH'] == '0'
@@ -295,12 +326,14 @@ module Citron
         anchor = next_id
         live=emit.call(anchor) if live
       end
-      if emitted >= 1000
+      if emitted >= 500
         now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         bounds = [[0,started],[500,marks[500]]]
         bounds << [2000,marks[2000]] if marks[2000]
-        bounds << [emitted,now]
+        bounds << [emitted,now] if emitted > bounds.last.first
         parts = bounds.each_cons(2).map { |(a,t0),(b,t1)| format('%d-%d %.1f', a, b, (b-a)/[t1-t0,1e-6].max) }
+        first = 128.0 / [marks[128] - started, 1e-6].max
+        warn format('[citron] first 128 decode tokens: %.1f tok/s', first) if ENV['CITRON_DFLASH2_FAST_START'] == '1'
         warn "[citron] decode tok/s by part of the reply: #{parts.join(', ')} (switch #{switch ? 'kept' : 'off'}, window learned over #{adaptive&.rounds_seen.to_i} rounds)"
       end
       if widths && !widths.empty?

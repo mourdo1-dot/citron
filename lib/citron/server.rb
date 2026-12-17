@@ -10,6 +10,23 @@ require_relative 'context_fit'
 
 module Citron
   class Server
+    # Prepare the exact graph the first request would use. No dummy prompt,
+    # generation, cache eviction or change to the session file fingerprint.
+    class ServingCache < PromptCache
+      def prepare(sampling)
+        return if @configuration
+        bind(sampling, 0)
+        @saved_changes = @changes
+      rescue StandardError
+        release_graph
+        raise
+      end
+
+      def phase_change
+        @rate_switch&.phase_change
+      end
+    end
+
     class Timings
       attr_reader :predicted_n
       # Called with llama.cpp's prompt_progress fields during prefill.
@@ -97,6 +114,7 @@ module Citron
       app = new(path, **options)
       server = app.http(host, port, ui)
       yield server if block_given?
+      app.start_preload if ENV['CITRON_PRELOAD'] == '1'
       url_host = host.include?(':') ? "[#{host}]" : host
       warn "Citron chat UI at http://#{url_host}:#{port}/"
       server.start
@@ -125,7 +143,7 @@ module Citron
       @im_end = Vocab.tokens(@vocab, '<|im_end|>').fetch(0)
       @im_start = Vocab.tokens(@vocab, '<|im_start|>').fetch(0)
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,prefill_batch:prefill_batch,
+      @cache = ServingCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,prefill_batch:prefill_batch,
                                storage:cache_storage,images:@images,store:cache_file)
       @slot = Mutex.new
       start_session_saver if cache_file
@@ -150,7 +168,32 @@ module Citron
       end
     end
 
+    # Reserve the inference slot before accepting requests. HTTP status remains
+    # available while weights and parked sessions load. A failed preload leaves
+    # normal lazy loading available on the next request.
+    def start_preload
+      return if @preload
+      ready = Queue.new
+      @preload = Thread.new do
+        @slot.synchronize do
+          started = clock
+          live_update(busy: true, phase: 'loading')
+          ready << true
+          begin
+            @cache.prepare(@defaults)
+            warn format('[citron] graph and session preload complete in %.2f s', clock - started)
+          rescue StandardError => e
+            warn "[citron] preload failed, retrying on demand: #{e.message}"
+          ensure
+            live_update(busy: false, phase: 'idle')
+          end
+        end
+      end
+      ready.pop
+    end
+
     def close
+      @preload&.join
       @cache.close
       @images&.close
       Vocab.close(@vocab)
@@ -229,7 +272,7 @@ module Citron
     # GET /v1/status `machine`, in PolyStrata's shape: the card's load, temperatures, power, clocks, fan and VRAM (AMD's
     # driver library on Windows, lib/citron/gpu_sensors.rb), Citron's own VRAM and budget, CPU load and system RAM.
     def machine_status
-      vram, name = @cache.vram
+      vram, name = @cache.vram unless @preload&.alive?
       @sensors ||= GpuSensors.new(name)
       gpu = {name: name.to_s}
       if vram
@@ -550,6 +593,7 @@ module Citron
                   throw :segment, [:end, hit]
                 end
               elsif id == @tool_start && tools
+                @cache.phase_change if @draft
                 output.finish
                 if thinking
                   # A call written inside the thinking is run as a call (PolyStrata's reasoning-call handling):
@@ -561,6 +605,7 @@ module Citron
                 call_bytes = +''.b
                 guard&.call_start
               elsif thinking && id == @end_thinking
+                @cache.phase_change if @draft
                 output.finish
                 field = :content
                 thinking = false
