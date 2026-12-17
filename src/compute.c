@@ -70,6 +70,11 @@ void citron_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        // A sparse exchange buffer belongs to this device; release it before the device.
+        if (c->exchange_buffer) {
+            vkDestroyBuffer(c->device, c->exchange_buffer, NULL);
+            vkFreeMemory(c->device, c->exchange_memory, NULL);
+        }
         vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
@@ -96,10 +101,6 @@ void citron_free(Compute *c) {
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
-    if (c->device && c->exchange_buffer) {
-        vkDestroyBuffer(c->device, c->exchange_buffer, NULL);
-        vkFreeMemory(c->device, c->exchange_memory, NULL);
-    }
     free(c->spans);
     free(c->split_ranges);
     free(c->page_host);
