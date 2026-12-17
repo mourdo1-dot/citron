@@ -51,8 +51,13 @@ module Citron
         raise 'multiple feature taps in one group' if @tap
         @tap = result.first
       end
+      # CITRON_TAP_ALL keeps every layer's block input so a row can be compared
+      # with the scalar decode path layer by layer.
+      (@tap_all ||= {})[@layer] = result.first if ENV['CITRON_TAP_ALL'] && prefix == 'hc_attn'
       result
     end
+
+    public def tap_layers = @tap_all || {}
 
     # Small states keep a snapshot after each verification row.
     def state(words, rows: true)
@@ -87,7 +92,7 @@ module Citron
     end
 
     def compact_tap? = @shared_scratch && @device_features && @batch > 2048 && @tap
-    def pinned_temporaries = compact_tap? ? super : super + [@tap].compact
+    def pinned_temporaries = (compact_tap? ? super : super + [@tap].compact) + (@tap_all ? @tap_all.values : [])
 
     def pack_temporaries(spans,base,others = [])
       spans.fetch(@tap)[1] = @dispatches.size if compact_tap?
@@ -96,6 +101,7 @@ module Citron
 
     def relocate_extra_inputs(resolve)
       super
+      @tap_all&.each { |layer,offset| @tap_all[layer] = resolve.call(offset) }
       if @tap
         @tap = resolve.call(@tap)
         if compact_tap?
@@ -116,11 +122,13 @@ module Citron
     def extra_transfer_ranges
       ranges = []
       ranges << [@tap,@emb*@batch] if @tap && !@device_features
+      @tap_all&.each_value { |offset| ranges << [offset,@emb] }
       ranges << [@raw_logits,@vocab_size] if @raw_logits
       ranges
     end
 
     def record_aux_outputs(ctx,width)
+      record_routing_outputs(ctx) if width <= 8
       if @tap_source
         rows = [width,2048].min
         Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
@@ -231,7 +239,7 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, extra_vram_bytes: 0, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
@@ -243,11 +251,17 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
+      # The VRAM copy that prompt reading uses for host K/V caches (upstream PR #15) is allocated beside the arenas.
+      stage_bytes = groups.map { |g| g.kv_stage_words.to_i }.max.to_i * 4
+      placement = Compute::Placement.new(groups, extra_bytes: extra_vram_bytes + stage_bytes)
+      groups.each { |g| g.placement = placement }
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+          following, residency = placement.dynamic
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,
+                        following:following,residency:residency))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -261,7 +275,12 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, following: nil, residency: nil)
+      @following, @residency = following, residency
+      # [layer, arena, byte offset] of each layer's routed expert IDs (ExpertFollowing).
+      @routing = active.flat_map do |g,_,arena|
+        g.report_routing ? g.routing_blocks.map { |layer,addr| [layer,arena,addr*4] } : []
+      end if following
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
@@ -275,6 +294,8 @@ module Citron
     attr_reader :tokens, :images
     attr_writer :langfix_phase
 
+    def first_context = @chain.first
+
     # The encoder whose image tokens prompts may contain.
     def images=(images)
       @images = images
@@ -285,7 +306,9 @@ module Citron
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
+    # stored_tokens: restoring a parked session (its KV was saved for that many tokens).
     def transfer_kv(tokens, kv, stored_tokens = nil)
+      @residency&.reach(tokens) if stored_tokens
       pos = 0
       @active.each { |g,ctx,_| pos = g.transfer_kv(ctx,tokens,kv,stored_tokens,pos) }
     end
@@ -319,17 +342,31 @@ module Citron
 
     def active_weight_bytes(gguf: false) = @active.sum { |g,_,_| g.active_weight_bytes(gguf:gguf) }
 
-    def prefill(ids)
+    # `ahead` holds the tokens a later call will prefill after `ids`: each full batch asks for the n-gram rows of
+    # the batch after it, so they come from the file while the GPU works.
+    def prefill(ids, ahead: [])
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
+      @host_times = Hash.new(0.0) if ENV['CITRON_PREFILL_HOST'] == '1'
+      upcoming = ids + (ahead || [])
+      @residency&.reach(@position+ids.size+(ahead || []).size, prompt: true)
       widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
       widths.each do |width,mode|
         while offset+width <= ids.size
-          forward(ids.slice(offset,width),mode,false)
-          yield(@position-width,width) if block_given?
+          forward(ids.slice(offset,width),mode,false,
+                  ahead: (upcoming.slice(offset+width,@batch) if width == @batch))
+          if block_given?
+            started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            yield(@position-width,width)
+            @host_times[:callback] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - started if @host_times && mode == 1
+          end
           offset += width
         end
+      end
+      if @host_times
+        warn 'prefill host: ' + @host_times.map { |name,s| format('%s %.0f ms', name, s*1000) }.join(', ')
+        @host_times = nil
       end
     end
 
@@ -345,6 +382,15 @@ module Citron
         graph.verification_times(ctx,width).each { |name,ms| sums[name] += ms }
       end
       sums
+    end
+
+    # CITRON_TAP_ALL debug: [layer, first row bytes] for every layer of every group.
+    def layer_dump
+      dump = {}
+      @active.each do |graph,_,arena|
+        graph.tap_layers.each { |layer,offset| dump[layer] = arena[offset*4,8192] }
+      end
+      dump
     end
 
     def draft_buffers
@@ -419,16 +465,25 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    def forward(ids,mode,head,checkpoint:false,ahead:nil)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
+      # CITRON_PREFILL_HOST=1: wall time of the host-side steps of each full prompt batch (reported by #prefill).
+      host = @host_times if mode == 1 && @host_times
+      mark = host && Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      lap = ->(name) { now = Process.clock_gettime(Process::CLOCK_MONOTONIC); host[name] += now - mark; mark = now } if host
       @embedding.write_inputs(@active,ids,@images)
-      positions = (@position...@position+ids.size).to_a.pack('L<*')
+      lap&.call(:inputs)
+      # This batch's rows are read; the next batch's are fetched while the GPU runs this one.
+      @embedding.prefetch(ahead) if ahead && !ahead.empty?
+      lap&.call(:prefetch)
+      slots = (@position...@position+ids.size).to_a.pack('L<*')
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
-        arena[g.position*4,positions.bytesize] = positions
+        arena[g.position*4,slots.bytesize] = slots
       end
       raise 'rotary positions out of step' unless @rope.size == @position
       Qwen4Embedding.write_rope(@active,@rope.append(ids),head:head)
+      lap&.call(:positions)
       # Penalties and the language phase see <|image_pad|> for image tokens.
       plain = @images ? Images.plain(ids) : ids
       if @penalty_history
@@ -446,7 +501,14 @@ module Citron
         phase = @pending ? @langfix_phase.dup : @langfix_phase
         graph.write_langfix_phase(arena,phase,plain)
       end
+      @residency&.reach(@position+ids.size)
+      lap&.call(:other)
       run(mode,head,checkpoint:checkpoint)
+      lap&.call(:gpu)
+      if @following && ids.size <= 8 && Qwen4VerifierGraph::WIDTH_MODES[ids.size] == mode
+        @routing.each { |layer,arena,offset| @following.note(layer,arena[offset,ids.size*32].unpack('L<*')) }
+        @following.step(ids.size)
+      end
       @pending_prompt_features = mode == 1 && @batch > Qwen4VerifierGraph::TAIL_WIDTH
       @tokens&.concat(ids) unless @pending
       @position += ids.size

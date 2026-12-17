@@ -131,11 +131,13 @@ module Citron
     def tile_formats = TILES
 
     HALF_PLANES = 15
+    # Must match CHANNELS and TOKENS in shaders/qwen4_half_planes_prompt.comp.
+    HALF_PLANES_CHANNELS, HALF_PLANES_TOKENS = 8, 8
     LANGFIX_HEAD = 2048 # specialization bit in tile_matvec
     def projection_format(tensor)
       cols,rows = tensor.dims
       return super | LANGFIX_HEAD if @langfix && tensor.name == 'output.weight'
-      return super unless @batch >= 64 && tensor.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0
+      return super unless @batch >= 64 && !Compute.narrow?(:halfplanes) && tensor.type == 'BF16' && cols % 1024 == 0 && rows % 16 == 0
       (@half_planes ||= {})[tensor.name] = true
       HALF_PLANES
     end
@@ -253,7 +255,9 @@ module Citron
 
     def prepare_prompt_workspace
       jobs = @batch * meta('expert_used_count')
-      @expert_tile = if @batch >= 512
+      @expert_tile = if Compute.narrow?(:experttile)
+                       1
+                     elsif @batch >= 512
                        16
                      elsif @batch >= 64
                        4
@@ -369,7 +373,7 @@ module Citron
         _,score_groups,score_args = grid
         (first...first+count).step(slots) do |start|
           n = [slots,first+count-start].min
-          if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
+          if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8) && !Compute.narrow?(:selectprefix))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
             shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
@@ -388,17 +392,54 @@ module Citron
     # Retain each selected position's softmax weight once. Four value sums per
     # channel preserve the scalar tile order while avoiding a 256-channel
     # partial vector for every 16-position tile.
+    # Two consecutive prompt tokens share the 16 WMMA rows of one workgroup: 8 query heads a K/V head leave
+    # half of every tile as padding in qwen4_sparse_gated (after Avalon b2c27c67, +2.5-3.5 % prefill there).
+    # qwen4_sparse_union builds each pair's pool list in the attention scratch, which the gated path leaves
+    # unused, in slices that fit it. Measured 2026-12-15 on the RX 9060 XT (E:\Citron\logs\qpair.log): prefill +1.2 % at
+    # 18K and +0.9 % at 45K new tokens, decode unchanged; greedy text equal for ~70 tokens, then a near-tie went the
+    # other way (the second token of a pair sums its cells in another order). CITRON_QPAIR=0 keeps the one-token kernel.
+    def schedule_paired_attention(q,k,v,scratch,last,selected,heads,kvheads,merge)
+      # Off by default again 2026-12-16 (see CITRON_DISJOINT); on with CITRON_QPAIR=1.
+      return false unless ENV['CITRON_QPAIR'] == '1'
+      selection_stride = @strides.fetch(selected)
+      return false unless selection_stride <= 1024 && (@capacity+3)/4 < 2**24
+      list_stride = (2*selection_stride+4) & ~3
+      room = @strides.fetch(scratch) * @partial_slots.fetch(scratch)
+      pairs = (@batch+1)/2
+      slots = [pairs, room/list_stride].min
+      return false if slots < 1
+      (0...pairs).step(slots) do |first|
+        count = [slots,pairs-first].min
+        union = [last,selected,selection_stride,scratch,list_stride,first,@batch]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_union'),union.pack('L*').ljust(64,"\0"),count,1]
+        params = [q,k,v,merge[3],scratch,list_stride,merge[2],heads,kvheads,first,@batch]
+        @prompt_dispatches << [prompt_kernel('qwen4_sparse_pair'),params.pack('L*').ljust(64,"\0"),[1,kvheads],count]
+      end
+      true
+    end
+
     def schedule_prompt_attention(groups, args, head_groups, merge)
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
-      if repeats == 8 && @batch >= 512
+      if @host_kv
+        # These kernels read the VRAM copy (binding 9). Refill it with the
+        # rows before this batch; this batch's rows were written to both.
+        copy = [@position,kvheads*68,k,v]
+        @prompt_dispatches << [prompt_kernel('kv_stage_copy'),copy.pack('L*').ljust(64,"\0"),1024,2]
+      end
+      # Paired attention reads K/V from the arena (binding 0), so a group whose cache lives in system memory keeps
+      # the one-token kernels, which read the VRAM copy.
+      if repeats == 8 && @batch >= 512 && !Compute.narrow?(:sparsegated) && !@host_kv
+        return if schedule_paired_attention(q,k,v,scratch,last,selected,heads,kvheads,merge)
+      end
+      if repeats == 8 && @batch >= 512 && !Compute.narrow?(:sparsegated)
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
         return
       end
-      if repeats == 8 && @batch >= 64
+      if repeats == 8 && @batch >= 64 && !Compute.narrow?(:sparse)
         splits = (tiles+7)/8
         stride = heads*splits*258
         slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
@@ -527,6 +568,59 @@ module Citron
         next if [wb[0],wb[1],wb[6],wb[7]].include?(wa[2])
         a[independent_slot(a)] = :independent
       end
+      # Upstream (pulled 2026-12-15 ~22:12). Off by default since 2026-12-16 while E:\Citron\copy-citron.ps1
+      # checks whether it caused the 33 % tool-call typos of the first long run after it went live: it compares
+      # operand base addresses only, and Citron reads one buffer through offset views. CITRON_DISJOINT=1 turns it on.
+      mark_disjoint_dispatches(ops, projection) if ENV['CITRON_DISJOINT'] == '1'
+    end
+
+    # Runs of adjacent decode dispatches whose operand sets are pairwise
+    # disjoint can share one barrier (after the last of the run). Sets are
+    # [reads, writes] of arena word bases. Unknown dispatches end a run.
+    def mark_disjoint_dispatches(ops, projection)
+      group = []
+      sets = []
+      flush = lambda do
+        group[0...-1].each { |op| op[independent_slot(op)] = :independent } if group.size > 1
+        group = []
+        sets = []
+      end
+      ops.each do |op|
+        rw = decode_operand_sets(op, projection)
+        unless rw
+          flush.call
+          next
+        end
+        r, w = rw
+        if sets.any? { |gr, gw| (w & (gr | gw)).any? || (r & gw).any? }
+          flush.call
+        end
+        group << op
+        sets << [r, w]
+      end
+      flush.call
+    end
+
+    def decode_operand_sets(op, projection)
+      kernel, _groups, args = op
+      values = lambda { |*idx| idx.filter_map { |i| args[i] }.reject(&:zero?) }
+      if kernel.zero?
+        case args[0]
+        when 0 then [values.call(1,2), values.call(3)]
+        when 1 then [values.call(1,2,3), values.call(3,4)]
+        when 5 then [values.call(1,2,7,10,11), values.call(3)]
+        when 13 then [values.call(1,2,5), values.call(3)]
+        when 21 then [values.call(1), values.call(3)]
+        when 22 then [values.call(1,2), values.call(3)]
+        when 23 then [values.call(1,2,3), values.call(4)]
+        when 27 then [values.call(1,2,3), values.call(4)]
+        when 28 then [values.call(1,2,3,4), values.call(5,6)]
+        when 29 then [values.call(1,4,5,9,10), values.call(2,3)]
+        when 41 then [values.call(1,3), values.call(2)]
+        end
+      elsif projection.call(kernel)
+        [values.call(0,1,4,5,6,7), values.call(2)]
+      end
     end
 
     def independent_slot(op) = op[1].is_a?(String) ? 4 : 3
@@ -621,26 +715,32 @@ module Citron
           return
         end
         return super if (first & LANGFIX_HEAD) != 0
-        if packed_mixer_width?(@batch) && (low_q = @mixer_down_q8[args[2]])
+        if packed_mixer_width?(@batch) && !Compute.narrow?(:mixer) && (low_q = @mixer_down_q8[args[2]])
           params = [args[1], args[4], low_q, args[2]]
           @prompt_dispatches << [prompt_kernel('qwen4_mixer_down'), params.pack('L*').ljust(64,"\0"), 9, @batch/8]
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
-        if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
+        if (@batch%64).zero? && !Compute.narrow?(:smallwmma) && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
-          @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
+          # Upstream (pulled 2026-12-15); off by default with CITRON_DISJOINT, on with CITRON_DENSE_WMMA=1.
+          if (@batch%128).zero? && ENV['CITRON_DENSE_WMMA'] == '1' && !Compute.narrow?(:densewmma)
+            # 128-row tiles for the 256 rows; the tail handles rows 256..259.
+            @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
+          else
+            @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
+          end
           tail = args.dup
           tail[10] = 256
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
-        if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
+        if (@batch%128).zero? && !Compute.narrow?(:densewmma) && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
         end
-        if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
+        if (@batch % 128).zero? && !Compute.narrow?(:backbone) && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
           tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
           @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
@@ -651,21 +751,21 @@ module Citron
           address = [args[0]].pack('L').ljust(64,"\0")
           grid = @batch*args[3]/1024
           @prompt_dispatches << [transpose,address,grid,1]
-          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/(4*HALF_PLANES_CHANNELS),@batch/HALF_PLANES_TOKENS]
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
-        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+        if @batch >= 64 && !Compute.narrow?(:iq4) && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
           shader = case first
                    when TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
-                   when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
+                   when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch && !Compute.narrow?(:q8matrix)
                    end
           if shader
             @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/64,@batch/64]
             return
           end
         end
-        if @batch >= 64 && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
+        if @batch >= 64 && !Compute.narrow?(:panel) && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
           panel = case args[3]
                   when 256 then [1,2,32] if (first & 1024) != 0
                   when 512 then [1,2,32] if (first & 512) != 0
@@ -680,7 +780,7 @@ module Citron
           end
         end
         # Wider projections amortize each weight load across 32 prompt positions.
-        if @batch >= 64 && (first & 255) >= 32 && second.zero?
+        if @batch >= 64 && !Compute.narrow?(:projection) && (first & 255) >= 32 && second.zero?
           wide = args[3] >= 1024 && args[9] >= 512
           shader = wide ? 'qwen4_projection32_prompt' : 'qwen4_projection_prompt'
           projection = prompt_kernel(shader, [first,second])
@@ -691,7 +791,7 @@ module Citron
       end
       if @expert_order
         first, second = @variants.key(kernel)
-        segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
+        segmented = @batch >= 512 && !Compute.narrow?(:segmented) && groups.first.even? && (first & 255) >= 32 &&
                     args[6].zero? && args[7].zero? &&
                     ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
                      (args[3] == 512 && second.zero? && (first & 1536) == 512))
@@ -707,7 +807,7 @@ module Citron
         if segmented
           args = args.dup
           args[15] = @expert_order
-          if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+          if !Compute.narrow?(:routedwmma) && @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
@@ -719,7 +819,7 @@ module Citron
         end
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
         groups_x = groups.first
-        if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&
+        if @expert_tile == 16 && !Compute.narrow?(:routed16) && groups_x.even? && (first & 255) >= 32 &&
            (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
           shader = 'qwen4_routed16_prompt'
           groups_x /= 2
@@ -737,8 +837,8 @@ module Citron
 
     def write_attention_cache(vec,blocks,dim)
       return super unless dim == 256 && @capacity > meta('attention.indexer.top_k')
-      cache = reserve(@capacity * (blocks/2) * 17)
-      @kv_layout << [cache,(blocks/2)*17,1]
+      cache = reserve_kv(@capacity * (blocks/2) * 17)
+      @kv_layout << [cache,(blocks/2)*17,1,@host_kv]
       record(0,blocks/2,41,vec,cache,@position,blocks)
       cache
     end
@@ -807,7 +907,7 @@ module Citron
       # The down projection and stream mixer consume quantized and float
       # versions of the same weighted RMS-normalized residual.
       inverse = alloc(streams)
-      if @batch>=64 && @emb==2048 && streams==4 && (previous=@dispatches.last) && previous[0]==0 && previous[2][0]==23 && previous[2][4]==x
+      if @batch>=64 && !Compute.narrow?(:hc) && @emb==2048 && streams==4 && (previous=@dispatches.last) && previous[0]==0 && previous[2][0]==23 && previous[2][4]==x
         @prefill_combine[x] = true
         @combined_norm[inverse] = previous[2][1,3]
       end
@@ -939,6 +1039,10 @@ module Citron
     # input (qwen4_ffn_verify_input) and, from four rows, decode each expert
     # once for all rows (qwen4_ffn_plan, qwen4_ffn_reuse_gate,
     # qwen4_ffn_verify_down). All layers share one device scratch.
+    def routing_ids(layer) = (@routing_blocks ||= {})[layer] ||= reserve(64)
+    # Public: Qwen4Verifier reads each layer's block after a step.
+    public def routing_blocks = @routing_blocks || {}
+
     def ffn_unit(first_op, last_op, layer, input, residual, injection, output)
       return unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
       fetch = ->(name) { weight("ffn_#{name}.weight") }
@@ -952,6 +1056,9 @@ module Citron
       row_unit(first_op, last_op, tails: true) do |_stride, rows|
         @ffn_scratch ||= [257,8,8,10*@emb/32,9*16*10].map { |words| reserve(8*words) }
         logits,ids,routing,input_q,hidden_q = @ffn_scratch
+        # Each layer leaves its expert IDs (8 per row, up to 8 rows) in a block of its own, which a step returns
+        # when the graph reports its routing (ExpertFollowing).
+        ids = routing_ids(layer)
         route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
@@ -1020,7 +1127,7 @@ module Citron
           [[prompt_kernel('qwen4_ssm_gate_q8'),vh,params]]
         end
       end
-      if @batch>=64 && width==128 && TILES.key?(weight('ssm_out.weight')[1].type)
+      if @batch>=64 && !Compute.narrow?(:ssmout) && width==128 && TILES.key?(weight('ssm_out.weight')[1].type)
         @recurrent_pack[normalized] = [gate,@quantized.fetch(gated)]
         @recurrent_gated[gated] = true
       end
@@ -1030,9 +1137,10 @@ module Citron
     def ple(x)
       raise 'unsupported PLE convolution geometry' unless meta('ple.conv_kernel') == 4 && meta('ple.ngram_size') == 3
       @ple_input = alloc(@emb)
-      key = grouped_norm(matrix('ple_key', @ple_input), 'ple_norm_key')
-      query = grouped_norm(x, 'ple_norm_query')
+      key = matrix('ple_key', @ple_input)
       value = matrix('ple_value', @ple_input)
+      key = grouped_norm(key, 'ple_norm_key')
+      query = grouped_norm(x, 'ple_norm_query')
       # A stream consumes its entire key before writing the gated value.
       gated = key
       record(0, streams, 27, key, query, value, gated, @emb)
@@ -1160,6 +1268,21 @@ module Citron
       active.each do |g,_,dst|
         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
       end
+    end
+
+    # Start reading the n-gram rows that `ids` will need when they follow the tokens written so far, while the GPU
+    # runs the batch before them (from horrified-dev/citron 4c757bb). The history is not advanced: rows that depend
+    # on the batch in between are only a guess, and the gather reads whatever did not arrive.
+    def prefetch(ids)
+      return if ids.nil? || ids.empty?
+      ids = ids.select { |id| id.between?(0,@embedding.dims.last-1) }
+      return if ids.empty?
+      history = @history.pack('L*')
+      rows = "\0" * (ids.size*@heads*4)
+      Weights.ple_rows(ids.pack('L*'),ids.size,history,@history.size,@multipliers,@offsets,@sizes,@per_gram,@eos,rows)
+      @shard.prefetch_packed(rows)
+    rescue StandardError => e
+      warn "[citron] n-gram prefetch skipped: #{e.message}"
     end
 
     # Rotary positions go to every group that has rotary ops.

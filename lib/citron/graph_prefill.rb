@@ -67,7 +67,7 @@ module Citron
           merge_kernel, heads, merge = ops.next
           raise 'expected tiled attention merge' unless merge_kernel.zero? && [7,13].include?(merge.first)
           schedule_prompt_attention(groups, args, heads, merge)
-        elsif kernel.zero? && args[0] == 1 && @batch >= 64
+        elsif kernel.zero? && args[0] == 1 && @batch >= 64 && !Compute.narrow?(:conv)
           convolve = args.dup
           convolve[0] = 19
           stride = @strides.fetch(args[1])
@@ -145,7 +145,7 @@ module Citron
                when 2 then [0,1,2,4,5,6,7]
                end
       start = (@prompt_base + @prompt_params.bytesize / 4) / 16
-      if @shared_scratch && count >= 64
+      if @shared_scratch && count >= 64 && !Compute.narrow?(:strided)
         base = args.dup
         strides = Array.new(16,0)
         serial = kernel.zero? && serial_op?(args.first)

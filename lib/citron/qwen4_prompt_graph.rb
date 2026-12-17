@@ -8,7 +8,39 @@ module Citron
 
     # RADV exposes a 32-bit storage buffer range. Larger context allocations
     # may require fewer layers in an arena, even with compact weights.
-    def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
+    # Layer groups whose arenas fit the VRAM this process can use: when they
+    # do not, the K/V caches of the first attention layers move to system
+    # memory, one layer at a time.
+    # Contexts whose K/V caches need not all sit in the arenas (upstream PR #15). Up to RESIDENT_KV_CONTEXT tokens
+    # the caches stay in the arenas: Placement keeps the part past the first 32K in system-RAM pages and
+    # ContextResidency trades it onto the card as a conversation grows, which is faster than a separate host
+    # buffer. Above that, upstream's VRAM check would move every layer's cache here (the weights alone do not fit
+    # a 16 GB card, so the check never passes), and the arenas would trade away all experts for the cache. Instead
+    # the K/V caches of the first attention layers go to host buffers, enough that the caches left in the arenas
+    # hold no more than a RESIDENT_KV_CONTEXT-token context does.
+    #   CITRON_HOST_KV=3,7   choose the layers by hand; CITRON_HOST_KV=none keeps every cache in the arenas
+    RESIDENT_KV_CONTEXT = Integer(ENV.fetch('CITRON_RESIDENT_KV_CONTEXT', '262144'))
+    def self.groups(model, layers, capacity, batch, **options)
+      chosen = Graph.host_kv_setting
+      recurrent = model.metadata['qwen4exp.attention.recurrent_layers']
+      if !chosen && !options[:looped] && recurrent && capacity > RESIDENT_KV_CONTEXT
+        attention = layers.to_a.select { |layer| recurrent.fetch(layer).zero? }
+        count = (attention.size * (1 - RESIDENT_KV_CONTEXT.to_f / capacity)).ceil.clamp(0, attention.size)
+        chosen = attention.first(count)
+      end
+      Graph.host_kv_layers = options[:looped] ? [] : (chosen || [])
+      groups = build_groups(model, layers, capacity, batch, **options)
+      unless Graph.host_kv_layers.empty?
+        host = groups.sum { |g| g.kv_words.to_i } * 4
+        stage = groups.map { |g| g.kv_words.to_i }.max * 4
+        warn format('[citron] plan: the K/V cache of attention layers %s (%.2f GiB) stays in system memory for this %d-token ' \
+                    'context; prompt reading uses a %.2f GiB copy on the card', Graph.host_kv_layers.join(','),
+                    host / 1024.0**3, capacity, stage / 1024.0**3)
+      end
+      groups
+    end
+
+    def self.build_groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
       if looped && (layers.to_a != (0...40).to_a ||
           model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])
         raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
@@ -17,10 +49,21 @@ module Citron
       options[:adapter] = looped if looped
       sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
       groups = []
+      # Fine tail: the last CITRON_FINE_TAIL layers (16 on Windows) go in groups of 4, so a context that
+      # does not quite fit the VRAM budget moves 4 layers to system RAM instead of 8.
+      last = layers.max
+      tail = Integer(ENV.fetch('CITRON_FINE_TAIL', Gem.win_platform? ? '16' : '0'))
+      tail = [tail, 12].min if looped # only the final 28...40 section; the looped middle keeps its mixer groups
+      # With a shared workspace an extra group costs almost no VRAM, so the last 8 layers go in pairs.
+      pairs = tail >= 8 && batch >= 64 && (batch >= 1024 || Compute.shared_scratch?) && ENV['CITRON_TAIL_PAIRS'] != '0'
+      width = ->(layer) { pairs && layer > last - 8 ? 2 : 4 }
+      fine = ->(layer) { tail.positive? && layer > last - tail }
       sections.each do |section,visits|
         slices = []
         section.each do |layer|
-          if slices.empty? || slices.last.size == 8 || (looped && LOOP_MIXERS.include?(layer)) ||
+          if slices.empty? || slices.last.size >= (fine.(layer) ? width.(layer) : 8) || fine.(layer) != fine.(slices.last.first) ||
+             (fine.(layer) && width.(layer) != width.(slices.last.first)) ||
+             (looped && LOOP_MIXERS.include?(layer)) ||
              (taps&.include?(layer) && slices.last.any? { |i| taps.include?(i) })
             slices << []
           end
@@ -39,6 +82,10 @@ module Citron
       end
       bytes = groups.map(&:scratch_bytes).compact.max
       groups.each { |g| g.workspace_bytes = bytes } if bytes
+      # One VRAM copy, the size of the largest host K/V cache, serves the
+      # prefill attention of every group whose cache is in system memory.
+      stage = groups.map { |g| g.kv_words.to_i }.max
+      groups.each { |g| g.kv_stage_words = stage } if stage&.positive?
       groups
     end
 
@@ -54,7 +101,7 @@ module Citron
             args[:taps] = [] if options[:taps]
           end
           graph = new(model,slice,capacity,batch:batch,checkpoints:false,**args)
-          break if graph.arena_bytes > 0xffff_ffff
+          break if graph.arena_bytes > Compute::MAX_ARENA_BYTES
           if graph.ple_input && graph.ple_input >> 30 == 1
             i = slice.index { |layer| model.metadata.fetch('qwen4exp.ple.layers').include?(layer) }
             if i && i.positive?
@@ -80,7 +127,16 @@ module Citron
 
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
+    # From horrified-dev/citron (rx-9060-xt-16gb, 891b770 and f446f0d): the widths that read what a prompt of
+    # unknown length leaves after its full batches. A batch costs a fixed amount on top of its rows (every expert
+    # it routes to is read once), so a remainder is read in few wide batches instead of 32-token batches and single
+    # rows. The server used to record the tails for the length of the first request after a start, so later
+    # prompts read most of their remainder one token at a time (a 26-token tool result at ~80 tok/s).
+    # CITRON_TAILS=old restores the previous widths.
+    GENERAL_TAILS = [[2048,25],[1024,26],[512,20],[256,27],[128,28],[64,29],[32,14],[16,30]].freeze
+
     def self.tail_modes(batch, tokens=nil, cached:false)
+      return GENERAL_TAILS.select { |width,_| width<batch } unless tokens || ENV['CITRON_TAILS'] == 'old'
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       modes = [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
@@ -96,7 +152,9 @@ module Citron
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,cached:false,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens,cached:cached)
-      @shared_scratch = batch >= 1024 && !layers.empty?
+      # One prompt workspace shared by all groups instead of one per group (upstream: batch 1024+).
+      # CITRON_SHARED_SCRATCH=1 also uses it for batches 64-768, which saves ~0.1 GiB of VRAM per group.
+      @shared_scratch = !layers.empty? && (batch >= 1024 || (batch >= 64 && Compute.shared_scratch?))
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if pass.positive?
         @bridge = 'workspace_entry' if layers.first == 12
@@ -250,7 +308,7 @@ module Citron
     end
 
     def attention_workspace(stride, slots)
-      return super unless @sparse && @batch >= 64
+      return super unless @sparse && @batch >= 64 && !Compute.narrow?(:sparse)
       alloc(stride,rows:slots)
     end
 

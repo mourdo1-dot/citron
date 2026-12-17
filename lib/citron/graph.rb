@@ -6,14 +6,58 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
-    attr_reader :input, :output, :position, :checkpoints, :ctx
+
+    # Layers whose K/V cache stays in system memory (upstream PR #15: Qwen4PromptGraph.groups picks them for
+    # contexts above 256K here). CITRON_HOST_KV=3,7 picks them by hand, CITRON_HOST_KV=none keeps every cache in VRAM.
+    class << self
+      attr_writer :host_kv_layers
+      def host_kv_layers = @host_kv_layers ||= []
+
+      def host_kv_setting
+        value = ENV['CITRON_HOST_KV'] or return nil
+        value.strip == 'none' ? [] : value.split(',').map { |i| Integer(i) }
+      end
+
+      # VRAM this process can allocate: the driver's device-local budget less
+      # what other processes use, less CITRON_VRAM_MARGIN_MIB (default 256).
+      def vram_limit
+        budget, used = Compute.device_memory(nil)
+        budget - used - Integer(ENV.fetch('CITRON_VRAM_MARGIN_MIB', '256')) * 1024**2
+      end
+
+      # Other device memory this process will allocate next to the target's
+      # groups, by name: the DFlash2 drafter's arena, a vision projector.
+      def extra_vram = @extra_vram ||= {}
+    end
+    attr_reader :input, :output, :position, :checkpoints, :ctx, :vram_label
+    attr_writer :placement
+    # Set by Placement before the graph is recorded: decode and verification steps also return the experts each
+    # layer routed to (ExpertFollowing).
+    attr_accessor :report_routing
+    def routing_blocks = {}
+
+    # [byte offset, bytes per token] of each full attention cache in the arena (pooled index keys are read whole
+    # every token; a cache kept in a host K/V buffer is not part of the arena's pages).
+    def context_caches
+      @kv_layout.filter_map { |offset, stride, ratio, host| [offset * 4, stride * 4] if ratio == 1 && !host }
+    end
+    def logits? = @logits
     attr_writer :storage_bytes
+    # Host K/V words of this group, and the VRAM copy shared by all groups.
+    attr_reader :kv_words
+    attr_accessor :kv_stage_words
     protected attr_reader :weights
 
     def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
       @model = model
+      @vram_label = [self.class.name.split('::').last, (layers.first.nil? ? (logits ? 'head' : '') : "layers #{layers.first}-#{layers.last}")].join(' ').strip
       @owner, @region_start = owner, start
+      @logits = logits
       @words = start
+      # Experiment: CITRON_HOST_KV=3,7 keeps the K/V cache of every group that
+      # contains one of these layers in system memory (binding 8).
+      @kv_words = 0
+      @host_kv = !(Graph.host_kv_layers & layers.to_a).empty?
       @batch = batch
       @strides = {}
       @temporary = {}
@@ -49,6 +93,17 @@ module Citron
     end
 
     def arena_bytes = @storage_bytes || @words * 4
+    def model_path = @model.path
+
+    # [layer, byte offset, bytes per expert, experts] for each routed-expert tensor in this arena.
+    def expert_slices
+      return [] if @owner
+      @weights.filter_map do |key, (offset, t, expand)|
+        m = key.match(/\Ablk\.(\d+)\.ffn_(?:gate|up|down|gate_up)_exps\.weight\z/)
+        next unless m && t.dims.size == 3
+        [m[1].to_i, offset * 4, weight_row_bytes(t, expand) * t.dims[1], t.dims[2]]
+      end
+    end
     def resident_arena_bytes = @owner ? 0 : arena_bytes
 
     def resident_weight_bytes
@@ -66,14 +121,31 @@ module Citron
 
     # RAM keeps one string per range. A file packs the ranges consecutively,
     # so a prefix restore must skip the unused suffix of each saved range.
+    # Ranges of a host K/V cache (PR #15, CITRON_HOST_KV) are mapped memory: they are copied directly, as a
+    # string in RAM or at their place in the file.
     def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
       file = kv.is_a?(File)
-      @kv_layout.each do |offset,stride,ratio|
+      restore = !!stored_tokens
+      @kv_layout.each do |offset,stride,ratio,host|
         n = (tokens/ratio)*stride*4
-        data = file ? kv.fileno : kv[pos]
-        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
-                                     data,file ? pos : nil,!!stored_tokens)
-        kv << result unless file || stored_tokens
+        if host
+          if file && restore
+            data = kv.pread(n,pos)
+            raise IOError, 'short session KV read' unless data.bytesize == n
+            Compute.transfer_host_kv(ctx,offset*4,n,data)
+          elsif file
+            data = Compute.transfer_host_kv(ctx,offset*4,n,nil)
+            raise IOError, 'short session KV write' unless kv.pwrite(data,pos) == n
+          else
+            result = Compute.transfer_host_kv(ctx,offset*4,n,restore ? kv[pos] : nil)
+            kv << result unless restore
+          end
+        else
+          data = file ? kv.fileno : kv[pos]
+          result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+                                       data,file ? pos : nil,restore)
+          kv << result unless file || restore
+        end
         pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
       end
       pos
@@ -88,8 +160,9 @@ module Citron
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime, upload: resident) do |ctx, arena|
         @ctx = ctx
+        Compute.check(Compute.kv_buffer(ctx, @kv_words*4, (@kv_stage_words || 0)*4)) if @kv_words.positive?
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
@@ -110,7 +183,7 @@ module Citron
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_pair qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)
@@ -130,15 +203,32 @@ module Citron
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
-          Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
+          status = if @owner
+                     Compute.upload_region(ctx,@owner.ctx,@region_start*4)
+                   else
+                     place = @placement ? @placement.place_for(self, ctx) : 2
+                     if place.is_a?(String)
+                       split = Compute.upload_split(ctx, place)
+                       unless split.zero?
+                         warn "[citron] #{@vram_label}: could not keep cold experts in system RAM (Vulkan #{split}); loading it whole"
+                         split = Compute.upload_placed(ctx, 2)
+                       end
+                       split
+                     else
+                       Compute.upload_placed(ctx, place)
+                     end
+                   end
+          Compute.vram_check(ctx, status, @vram_label, resident_arena_bytes, weights: resident_weight_bytes)
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
-          if lifetime && !@kv_layout.empty?
-            offset,stride, = @kv_layout.first
+          if lifetime && (entry = @kv_layout.find { |_,_,_,host| !host })
+            # Transfers of arena K/V pass through a range of the arena's own cache.
+            offset,stride, = entry
             @kv_scratch = [offset, [1024**2, @capacity*stride].min]
             ranges << @kv_scratch
           end
+          ranges += routing_blocks.values.map { |addr| [addr,64] } if @report_routing
           arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
           Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4) if previous
           inputs = [[@position * 4, 4]] + extra_inputs.map { |addr, words| [addr * 4, words * 4] }
@@ -197,7 +287,8 @@ module Citron
                 @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
               end
       if label == 'projection' && ENV['CITRON_PROFILE_WEIGHTS']=='1'
-        @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')] }
+        # With the storage type and MiB, so the profile shows how close each read gets to the card's bandwidth.
+        @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,format('%s %s %.1fMiB',t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight'),t.type,Weights.row_size(t)*t.dims.drop(1).reduce(1,:*)/1048576.0)] }
         names = params[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset) }
         label = "projection #{names.join('+')}"
       end
@@ -248,7 +339,13 @@ module Citron
     end
 
     def record_input_transform(ctx,width); end
-    def record_aux_outputs(ctx,width); end
+    def record_aux_outputs(ctx,width)
+      record_routing_outputs(ctx) if width <= 8
+    end
+
+    def record_routing_outputs(ctx)
+      routing_blocks.each_value { |addr| Compute.output(ctx, addr * 4, 256) } if @report_routing
+    end
     def relocate_extra_schedules(resolve); end
     def pinned_temporaries = [@position,@input,@output,*extra_inputs.map(&:first),*@checkpoints.values]
     def upload_extra_parameters(arena); end
@@ -272,11 +369,19 @@ module Citron
       offset
     end
 
+    # K/V cache words: in the arena, or in the group's host K/V buffer.
+    def reserve_kv(words)
+      return reserve(words) unless @host_kv
+      offset = @kv_words
+      @kv_words += words
+      offset
+    end
+
     # Addresses above the Vulkan arena limit identify batch-local scratch until
     # both command schedules have been built, including per-token offsets.
     TEMP_BASE = 1 << 31
     def alloc(words, rows: @batch)
-      if @batch >= 64
+      if @batch >= 64 && !Compute.narrow?(:temps)
         offset = @next_temporary
         @temporary[offset] = words * rows
         @next_temporary += words * rows
