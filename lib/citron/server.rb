@@ -63,6 +63,43 @@ module Citron
       def phase_change
         @rate_switch&.phase_change
       end
+
+      def generate(ids, limit, prefix_at: nil, **options, &emit)
+        @request_prefix_end = prefix_at
+        super(ids, limit, prefix_at: prefix_at, **options, &emit)
+      ensure
+        @request_prefix_end = nil
+      end
+
+      private
+
+      # A new keyed chat can arrive while a different, long conversation is
+      # parked (including just after server restart). Borrow only the exact
+      # system/tools prefix at an existing checkpoint, never the donor's key or
+      # its user messages. The portable session and checkpoint formats stay the same.
+      def select_session(key, ids, boundary, reuse)
+        at = @request_prefix_end
+        new_key = key && key != @key && @parked.none? { |entry| entry.key == key }
+        position = super
+        return position unless reuse && new_key && !@file_backed && at &&
+                               ENV['CITRON_PARKED_PREFIX'] != '0' &&
+                               at >= self.class::SHARED_MIN && position < at && at <= boundary
+
+        prefix = ids.first(at)
+        return position if prefix.any?(&:negative?)
+        donor = @parked.reverse_each.find do |entry|
+          entry.key != key && entry.checkpoints.key?(at) && entry.tokens.first(at) == prefix
+        end
+        return position unless donor
+
+        # Stock selection already parked the old live chat if necessary.
+        # Don't let copy_start park that chat again with the pruned checkpoints.
+        self.checkpoints = {}
+        copy_start(donor, at)
+        self.checkpoints = @checkpoints.slice(at)
+        @branches = [at]
+        at
+      end
     end
 
     class Timings
