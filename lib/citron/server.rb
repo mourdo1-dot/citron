@@ -133,6 +133,17 @@ module Citron
     # Prepare the exact graph the first request would use. No dummy prompt,
     # generation, cache eviction or change to the session file fingerprint.
     class ServingCache < PromptCache
+    # Called with the server's generation lock held. Reclaim only a parked
+    # entry; the live target, checkpoints and persistent save stay untouched.
+    def discard_oldest_for_memory(protected_key = nil)
+      index = @parked.index { |entry| protected_key.nil? || entry.key != protected_key }
+      return 0 unless index
+      entry = @parked.delete_at(index)
+      bytes = entry.bytes
+      discard(entry)
+      bytes
+    end
+
       def prepare(sampling)
         return if @configuration
         bind(sampling, 0)
@@ -398,6 +409,8 @@ module Citron
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
+    rescue MemoryPressure
+      memory_error(res)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
     rescue Compute::OutOfVram => e
@@ -499,9 +512,63 @@ module Citron
          presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
     end
 
+    class MemoryPressure < StandardError; end
+
+    # Inspired by brocasm/citron b21bf5d. The Windows host memory probe is
+    # already supported by /v1/status. Do not treat pagefile size as free RAM.
+    def memory_floor
+      return @memory_floor if defined?(@memory_floor)
+      default = Gem.win_platform? ? 2048 : 0
+      setting = ENV.fetch('CITRON_MEMORY_FLOOR_MIB',default.to_s)
+      amount = Integer(setting,10)
+      raise ArgumentError unless amount.between?(0,131072)
+      @memory_floor = amount << 20
+    rescue ArgumentError
+      warn "[citron] invalid CITRON_MEMORY_FLOOR_MIB; using #{default} MiB"
+      @memory_floor = default << 20
+    end
+
+    def available_host_memory
+      used,total = system_ram
+      total-used if total && used
+    end
+
+    def memory_low?
+      floor = memory_floor
+      return false if floor.zero?
+      available = available_host_memory
+      available && available < floor
+    end
+
+    def release_parked_for_memory(protected_key)
+      raise 'memory reclaim requires the generation lock' unless @slot.owned?
+      while memory_low?
+        break unless @cache.discard_oldest_for_memory(protected_key).positive?
+        GC.start(full_mark:true,immediate_sweep:true)
+      end
+      !memory_low?
+    end
+
+    def memory_preflight(protected_key)
+      return true unless memory_low?
+      return false unless @slot.try_lock
+      begin
+        # A concurrent preload can also restore parked sessions; do not
+        # change its cache while the builder owns it.
+        @preload&.alive? ? false : release_parked_for_memory(protected_key)
+      ensure
+        @slot.unlock
+      end
+    end
+
+    def memory_error(res)
+      res['Retry-After'] = '2'
+      error(res,503,'Not enough available host memory; wait or close other applications.','memory_guard')
+    end
+
     def error(res, status, message, code = nil)
       res.status = status
-      res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
+      res.body = JSON.generate(error: {message: message, type: status >= 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
     def completion(res, data, chat, conversation_id)
@@ -516,6 +583,9 @@ module Citron
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
+      cache_key = data.fetch('prompt_cache_key',conversation_id)
+      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+      return memory_error(res) unless memory_preflight(cache_key)
       live_timings = data.fetch('timings_per_token', false)
       raise ArgumentError, 'timings_per_token must be boolean' unless [true,false].include?(live_timings)
       progress = data.fetch('return_progress', false)
@@ -594,8 +664,6 @@ module Citron
 
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
-      cache_key = data.fetch('prompt_cache_key',conversation_id)
-      raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
@@ -604,6 +672,9 @@ module Citron
         @last_request = Time.now
         @slot.synchronize do
           live_update(queued: [(@live[:queued] || 0) - 1, 0].max) if @live[:queued].to_i.positive?
+          if memory_low? && (@preload&.alive? || !release_parked_for_memory(cache_key))
+            raise MemoryPressure,'Not enough available host memory; retry after freeing memory.'
+          end
           live_update(busy: true, phase: 'reading', prompt_tokens: ids.size, prompt_total: ids.size, prompt_read: 0, generated: 0,
                       max_tokens: limit, tail: +'', tool: '', bottleneck: nil, started: clock, first_token: nil)
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
@@ -648,6 +719,9 @@ module Citron
         reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
+        socket.write("data: [DONE]\n\n")
+      rescue MemoryPressure => e
+        send_event.call(error: {type: 'server_error', code: 'memory_guard', message: e.message})
         socket.write("data: [DONE]\n\n")
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.

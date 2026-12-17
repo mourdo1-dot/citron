@@ -115,6 +115,19 @@ YAML rose from 289.1 to 294.9 tok/s (+2.0%), and an edit with a closing
 summary from 263.7 to 267.5 tok/s (+1.4%). The Python rewrite and
 ordinary text did not trigger the shortcut.
 
+## Windows memory backpressure
+
+Citron checks available physical RAM before generation on Windows. The
+default floor is 2,048 MiB; CITRON_MEMORY_FLOOR_MIB takes an integer MiB
+value (0 disables it). Under pressure, Citron can evict an older parked
+cache while preserving the active chat, checkpoint state and saved files.
+A request still below the floor receives a retryable HTTP 503 rather than
+starting inference.
+
+A simulated low-memory HTTP test rejected streaming and non-streaming
+requests, evicted only a parked fixture and then resumed the active
+fixture with 9,533 of 9,534 prompt tokens cached.
+
 ## Local setup
 
 See the project README for Windows build prerequisites and its pinned Git
