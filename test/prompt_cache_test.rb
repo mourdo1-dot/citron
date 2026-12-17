@@ -18,7 +18,7 @@ class PromptCacheTest < Minitest::Test
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
     end
-    def prefill(ids)
+    def prefill(ids, **)
       n = position
       @rows[n,ids.size] = ids
       @tokens.concat(ids)
@@ -121,6 +121,20 @@ class PromptCacheTest < Minitest::Test
     assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
   end
 
+  # A summary-like request (another prompt) parks the long chat; the next request shares only the chat's start.
+  def test_parked_conversation_lends_its_start_without_being_taken_over
+    with_cache do |cache|
+      chat = Array.new(40000) { |i| i % 97 + 1 }
+      assert_equal 0, warm(cache, chat)
+      assert_equal 0, warm(cache, [5000] + Array.new(20000, 3))
+      parked = cache.instance_variable_get(:@parked)
+      assert_equal 1, parked.size
+      assert_equal 8192, warm(cache, chat.first(9000) + Array.new(100, 4))
+      assert(cache.instance_variable_get(:@parked).any? { |e| e.tokens.size == chat.size - 1 }, 'the chat stays parked')
+      assert_equal chat.size - 1, warm(cache, chat)
+    end
+  end
+
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }
@@ -129,8 +143,8 @@ class PromptCacheTest < Minitest::Test
     cache.close
   end
 
-  def warm(cache, ids, key=nil, reuse:true)
-    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
+  def warm(cache, ids, key=nil, reuse:true, prefix_at: nil)
+    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key,prefix_at:prefix_at)
     cache.cached_tokens
   end
 
@@ -194,6 +208,46 @@ class PromptCacheTest < Minitest::Test
       assert_equal 3,warm(cache,[1,2,3,9])
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
+    end
+  end
+
+  # A new conversation (another key) with the same system prompt starts where that prompt ends.
+  def test_new_conversation_starts_at_the_shared_system_prompt
+    with_cache do |cache|
+      system = (1..300).to_a
+      assert_equal 0,warm(cache,system+[1001,1002,1003],'A',prefix_at:300)
+      assert_equal 300,warm(cache,system+[2001,2002],'B',prefix_at:300)
+      # A different system prompt shares nothing.
+      assert_equal 0,warm(cache,(5000..5300).to_a+[1],'C',prefix_at:301)
+      # The first conversation still continues from its own parked rows.
+      assert_equal 302,warm(cache,system+[1001,1002,1003,1004,1005],'A',prefix_at:300)
+    end
+  end
+
+  # Sessions written to the cache file come back after a restart, and a file from other graphs is not read.
+  def test_sessions_survive_a_restart
+    require 'tmpdir'
+    Dir.mktmpdir do |dir|
+      model_file = File.join(dir,'m-00001-of-00002.gguf')
+      File.write(model_file,'x')
+      model = Struct.new(:path).new(model_file)
+      store = File.join(dir,'sessions.bin')
+      open = ->(*, **, &ready) { ready.call(Target.new) }
+      Citron::Qwen4Verifier.stub(:open, open) do
+        a = Citron::PromptCache.new(model,nil,32768,prefill_batch:32,store:store)
+        warm(a,(1..100).to_a+[7,8,9],'A',prefix_at:100)
+        a.close
+        assert File.exist?(store)
+        b = Citron::PromptCache.new(model,nil,32768,prefill_batch:32,store:store)
+        assert_equal 0,warm(b,[42,43],'Z')
+        assert_equal 102,warm(b,(1..100).to_a+[7,8,9,10],'A')
+        b.close
+        File.write(model_file,'changed model')
+        c = Citron::PromptCache.new(model,nil,32768,prefill_batch:32,store:store)
+        assert_equal 0,warm(c,[42,43],'Z')
+        assert_equal 0,warm(c,(1..100).to_a+[7,8,9,10],'A')
+        c.close
+      end
     end
   end
 end

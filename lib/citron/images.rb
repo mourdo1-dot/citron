@@ -102,6 +102,9 @@ module Citron
     # Add tokens and return their words for the graph: per token its own
     # (t, h, w), then that of the first member of the four-key pool it ends.
     def append(ids)
+      # A verifier given its encoder before any token (images= on a fresh target) syncs an empty history:
+      # flatten! below returns nil for an empty table, which crashed every image prompt on a new graph.
+      return ''.b if ids.empty?
       slot = size
       upcoming, base = slot.zero? ? [0,0] : @table.byteslice((slot-1)*WORDS*4+12,8).unpack('L2')
       return append_text(ids, slot, upcoming, base) unless ids.any?(&:negative?)
@@ -130,7 +133,7 @@ module Citron
       return ''.b if ids.empty?
       n = ids.size
       t = (upcoming...upcoming+n).to_a
-      @table << t.zip(t, t, t.map(&:succ), Array.new(n, base)).flatten!.pack('L*')
+      @table << t.zip(t, t, t.map(&:succ), Array.new(n, base)).flatten.pack('L*')
       @ids.concat(ids)
       # Per token: (u, u, u), then the first member of the pool it ends: three
       # tokens earlier, from the table when that falls before this chunk.

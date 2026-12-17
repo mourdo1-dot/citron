@@ -4,6 +4,9 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'loop_guard'
+require_relative 'gpu_sensors'
+require_relative 'context_fit'
 
 module Citron
   class Server
@@ -101,26 +104,50 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192, prefill_batch: nil, alias_name: nil,
+                   cache_storage: :ram, mmproj: nil, model_id: nil, cache_file: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
+      # Thinking tokens before the thinking is wrapped up (PolyStrata's reasoning_budget_tokens; a request may send its own).
+      @reasoning_budget = Integer(ENV.fetch('CITRON_REASONING_BUDGET', '49152'))
+      @reasoning_budget = nil unless @reasoning_budget.positive?
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
       @model = GGUF.new(path)
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
-      @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      @name = model_id || alias_name || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+      @im_end = Vocab.tokens(@vocab, '<|im_end|>').fetch(0)
+      @im_start = Vocab.tokens(@vocab, '<|im_start|>').fetch(0)
       @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               storage:cache_storage,images:@images)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,prefill_batch:prefill_batch,
+                               storage:cache_storage,images:@images,store:cache_file)
       @slot = Mutex.new
+      start_session_saver if cache_file
       @created = Time.now.to_i
+      @live = {busy: false, phase: 'idle'}
+      @live_lock = Mutex.new
+    end
+
+    # Closing the console window ends Citron without a chance to save, so the sessions are also written after
+    # CITRON_SAVE_IDLE seconds (default 120) without a request, once per change.
+    def start_session_saver
+      idle = Integer(ENV.fetch('CITRON_SAVE_IDLE','120'))
+      return unless idle.positive?
+      @last_request = Time.now
+      Thread.new do
+        loop do
+          sleep 15
+          (@last_request = Time.now; next) if @slot.locked?
+          next if Time.now - @last_request < idle
+          @slot.synchronize { @cache.save_sessions } rescue warn("[citron] cache: idle save failed: #{$!.message}")
+        end
+      end
     end
 
     def close
@@ -130,10 +157,16 @@ module Citron
     end
 
     def http(host, port, ui)
-      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+      # From upstream PR #8: WEBrick listens through Socket.tcp_server_sockets, which sets SO_REUSEADDR. On Windows
+      # that lets Citron bind a port another program already serves, and the other program keeps getting the
+      # requests (a leftover test server answered a whole comparison run on 8099 that way). TCPServer.new fails with
+      # EADDRINUSE instead.
+      exclusive = Gem.win_platform?
+      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DoNotListen: exclusive, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools].each do |prefix|
+      server.listeners << TCPServer.new(host, port) if exclusive
+      %w[/v1 /props /slots /health /tools /status].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -146,6 +179,8 @@ module Citron
       model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
       result = case route
                when '/health' then {status: 'ok'}
+               when '/status' then live_status
+               when '/v1/status' then machine_status
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
@@ -164,6 +199,9 @@ module Citron
       res.body = JSON.generate(result)
     rescue JSON::ParserError
       error(res, 400, 'Invalid JSON')
+    rescue Compute::OutOfVram => e
+      warn "citron: #{e.message}"
+      error(res, 500, "Citron: #{e.message}")
     rescue ArgumentError => e
       error(res, 400, e.message)
     rescue StandardError => e
@@ -173,9 +211,85 @@ module Citron
 
     private
 
+    # GET /status in the shape PolyStrata answers it, for OpenCode's Work Plan panel:
+    # busy, phase (reading / thinking / answering / tool), token counts, speed and the last 600 streamed characters.
+    def live_status
+      @live_lock.synchronize do
+        s = @live.dup
+        now = clock
+        if s[:started]
+          s[:elapsed_s] = (now - s[:started]).round(1)
+          s[:tokens_per_s] = (s[:generated] / (now - s[:first_token])).round(1) if s[:first_token] && s[:generated].to_i > 1 && now > s[:first_token]
+        end
+        s.delete(:started); s.delete(:first_token)
+        s.merge(model: @name)
+      end
+    end
+
+    # GET /v1/status `machine`, in PolyStrata's shape: the card's load, temperatures, power, clocks, fan and VRAM (AMD's
+    # driver library on Windows, lib/citron/gpu_sensors.rb), Citron's own VRAM and budget, CPU load and system RAM.
+    def machine_status
+      vram, name = @cache.vram
+      @sensors ||= GpuSensors.new(name)
+      gpu = {name: name.to_s}
+      if vram
+        used, budget, size, known = vram
+        gpu[:used_mib] = (used / 1024**2).round if known
+        gpu[:total_mib] = (size / 1024**2).round
+        gpu[:budget_mib] = (budget / 1024**2).round if known
+        gpu[:citron_mib] = gpu[:used_mib] if known
+      end
+      card = @sensors.gpu
+      gpu[:name] = card[:name] if gpu[:name].empty? && card[:name]
+      gpu[:used_mib] = card[:vram_used_mib] if card[:vram_used_mib] # the whole card, as PolyStrata shows it
+      gpu[:total_mib] ||= card[:vram_total_mib]
+      gpu.merge!(card.except(:name, :vram_used_mib, :vram_total_mib))
+      machine = {gpu: gpu.compact}
+      if (load = @sensors.cpu_load)
+        machine[:cpu] = {load_pct: load}
+      end
+      if (ram = system_ram)
+        machine[:ram] = {used_gib: (ram[0] / 1024.0**3).round(1), total_gib: (ram[1] / 1024.0**3).round(1)}
+      end
+      {machine: machine}
+    end
+
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    # [used, total] bytes of system RAM (Windows: GlobalMemoryStatusEx; elsewhere /proc/meminfo), nil if unknown.
+    def system_ram
+      if Gem.win_platform?
+        require 'fiddle'
+        @memory_status ||= Fiddle::Function.new(Fiddle.dlopen('kernel32')['GlobalMemoryStatusEx'], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+        buf = [64].pack('L') + "\0" * 60
+        return nil if @memory_status.call(buf).zero?
+        total, avail = buf.unpack('x8Q<Q<')
+        [total - avail, total]
+      elsif File.readable?('/proc/meminfo')
+        info = File.read('/proc/meminfo').scan(/^(\w+):\s+(\d+)/).to_h { |k,v| [k, v.to_i * 1024] }
+        [info['MemTotal'] - info.fetch('MemAvailable', 0), info['MemTotal']]
+      end
+    rescue StandardError
+      nil
+    end
+
+    def live_update(**fields)
+      @live_lock.synchronize { @live.merge!(fields) }
+    end
+
+    def live_token(piece, phase)
+      @live_lock.synchronize do
+        @live[:generated] = @live[:generated].to_i + 1
+        @live[:first_token] ||= clock
+        @live[:phase] = phase
+        tail = (@live[:tail] || +'') + piece.to_s.dup.force_encoding('UTF-8').scrub
+        @live[:tail] = tail.length > 600 ? tail[-600..] : tail
+      end
+    end
+
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !@images.nil?, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
@@ -214,16 +328,52 @@ module Citron
         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
         effort = @reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
-        effort = data['reasoning_effort'] if data['reasoning_effort']
+        # After nampham-us f4ef4f7 / imranZMiko d6059f6: OpenAI-style names (none, minimal, medium) and an effort sent
+        # in chat_template_kwargs map onto Citron's off/low/high/xhigh; an unknown name uses the server default
+        # instead of failing the request with "unknown reasoning effort".
+        requested = data['reasoning_effort'] || kwargs['reasoning_effort']
+        effort = EFFORT_NAMES.fetch(requested.to_s.downcase, @reasoning) if requested
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
+      if chat && effort != 'off' && LoopGuard.summary_request?(data['messages'])
+        # OpenCode's conversation summary needs no thinking: the whole cap goes to the summary. The sampling
+        # settings stay as they were, so the loaded graph is reused.
+        warn '[citron] conversation-summary request: thinking off so the whole cap goes to the summary'
+        effort = 'off'
+        sampling = Sampling.new(reasoning: 'off', draft: @draft, temperature: sampling.temperature, top_p: sampling.top_p,
+                                top_k: sampling.top_k, min_p: sampling.min_p, presence_penalty: sampling.presence_penalty,
+                                repetition_penalty: sampling.repetition_penalty)
+      end
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
-      ids = with_images(ids, conversation.images) if chat
+      if chat && conversation.images.empty?
+        summary = LoopGuard.summary_request?(data['messages'])
+        reserve = summary ? 16384 : 1024
+        if ids.length > @capacity - reserve
+          before = ids.length
+          messages, steps, = ContextFit.fit(data['messages'], @capacity - reserve, summary: summary) do |list|
+            Chat.tokens(@vocab, @specials, Chat.new(list, data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling)).length
+          end
+          conversation = Chat.new(messages, data.fetch('tools',[]), data.fetch('tool_choice','auto'))
+          text = conversation.prompt(sampling)
+          ids = Chat.tokens(@vocab, @specials, text)
+          warn format('[citron] prompt of %d tokens is over the %d-token context: %s -> %d tokens',
+                      before, @capacity, steps.join(', '), ids.length)
+        end
+      end
+      if chat && !conversation.images.empty?
+        live_update(phase: 'reading', prompt_total: ids.size, prompt_read: 0,
+                    bottleneck: {summary: "reading #{conversation.images.size} picture(s) on the CPU", details: {}})
+        started = clock
+        ids = with_images(ids, conversation.images)
+        warn format('[citron] %d image(s) in %.2f s, %d prompt tokens', conversation.images.size, clock - started, ids.size)
+      end
       room = @capacity - ids.length
-      raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+      # OpenAI's wording, which OpenCode recognises as a context overflow and answers by compacting the chat.
+      raise ArgumentError, "This model's maximum context length is #{@capacity} tokens. However, your messages resulted in " \
+                           "#{ids.length} tokens. (context_length_exceeded)" unless room.positive?
       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
       limit = data.fetch('max_completion_tokens') { data.fetch('max_tokens') { data.fetch('n_predict', @max_output_tokens || room) } }
       limit = room if limit == -1 && !data.key?('max_completion_tokens')
@@ -232,6 +382,9 @@ module Citron
       # Without --seed or a seed in the request, each request samples with its own.
       seed = data.fetch('seed') { @seed || SecureRandom.random_number(1 << 31) }
       raise ArgumentError, 'seed must be an integer' unless seed.is_a?(Integer)
+      requested = data['reasoning_budget_tokens'] || data['thinking_budget_tokens'] || @reasoning_budget
+      raise ArgumentError, 'reasoning_budget_tokens must be a positive integer' unless requested.nil? || (requested.is_a?(Integer) && requested.positive?)
+      budget = chat && effort != 'off' ? LoopGuard.thinking_budget(limit, requested) : nil
       stops = data['stop'] || []
       stops = [stops] if stops.is_a?(String)
       raise ArgumentError, 'stop expects up to four nonempty strings' unless stops.is_a?(Array) && stops.size <= 4 && stops.all? { |s| s.is_a?(String) && !s.empty? }
@@ -246,13 +399,21 @@ module Citron
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
       timings = Timings.new
       generate = proc do |&emit|
+        live_update(queued: (@live[:queued] || 0) + 1) if @slot.locked?
+        @last_request = Time.now
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          live_update(queued: [(@live[:queued] || 0) - 1, 0].max) if @live[:queued].to_i.positive?
+          live_update(busy: true, phase: 'reading', prompt_tokens: ids.size, prompt_total: ids.size, prompt_read: 0, generated: 0,
+                      max_tokens: limit, tail: +'', tool: '', bottleneck: nil, started: clock, first_token: nil)
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key,
+                                         budget: budget, &emit)
           stats = timings.to_h
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
           [reason, usage, stats]
+        ensure
+          live_update(busy: false, phase: 'idle', tool: '', bottleneck: nil)
         end
       end
       if stream
@@ -290,8 +451,8 @@ module Citron
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
       rescue StandardError => e
-        warn "citron: #{e.full_message}"
-        send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+        warn(e.is_a?(Compute::OutOfVram) ? "citron: #{e.message}" : "citron: #{e.full_message}")
+        send_event.call(error: {type: 'server_error', message: e.is_a?(Compute::OutOfVram) ? "Citron: #{e.message}" : 'Inference failed'})
         socket.write("data: [DONE]\n\n")
       end
     end
@@ -319,42 +480,172 @@ module Citron
       ids.flat_map { |id| id == Images::TOKEN ? expanded.shift : id }
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    # Generation with PolyStrata's guards (lib/citron/loop_guard.rb): answer and tool-call loops end the reply,
+    # a thinking loop or the thinking budget wraps the thinking up once so the model answers, a reply that ends
+    # inside its thinking is continued once with the thinking closed, and a tool call written inside the thinking
+    # is run as a call. CITRON_LOOP_GUARD=0 turns the guards off.
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, budget: nil)
       field = thinking ? :reasoning_content : :content
-      emit = proc { |s| yield field,s }
+      guard = LoopGuard::Reply.new(->(i) { Vocab.piece(@vocab,i).dup.force_encoding('UTF-8').scrub }) unless ENV['CITRON_LOOP_GUARD'] == '0'
+      reasoning = +''
+      answered = false
+      emit = proc do |s|
+        yield field,s
+        if field == :reasoning_content
+          reasoning << s
+          reasoning = reasoning[-200_000..] if reasoning.size > 400_000
+        else
+          answered ||= !s.strip.empty?
+          if guard && (hit = guard.content(s))
+            throw :segment, [:end, hit]
+          end
+        end
+      end
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
+      tools = conversation && !conversation.tools.empty?
+      history = ids
+      used = 0
+      thought = 0
+      next_check = LoopGuard::LOOP_CHECK_EVERY
+      wraps = 0
+      close_retried = false
+      call_resumes = 0
+      ended = nil
+      segment_timings = timings
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
-          timings.record_token
-          if call_bytes && id == @tool_end
-            body = call_bytes.force_encoding('UTF-8').scrub
-            if (call = conversation.parse_call(body))
-              yield :tool_calls, [call.merge(index: calls)]
-              calls += 1
-            else
-              throw :stop, 'stop' unless output.write("<tool_call>#{body}</tool_call>")
+        loop do
+          seg = []
+          action = catch(:segment) do
+            @cache.generate(history, limit - used, sampling: sampling, seed: seed + 7919 * call_resumes, reuse: reuse || history != ids, key: cache_key,
+                            timings: segment_timings, prefix_at: prefix_end(ids), stops: turn_stops(history), progress: history.equal?(ids) ? read_progress(ids) : nil) do |id|
+              seg << id
+              used += 1
+              timings.record_token
+              piece = Vocab.piece(@vocab,id)
+              live_token(piece, call_bytes ? 'tool' : (thinking ? 'thinking' : 'answering'))
+              if guard && (hit = guard.token(id, call_bytes ? :call : (thinking ? :reasoning : :content)))
+                throw :segment, [:end, hit]
+              end
+              if call_bytes && id == @tool_end
+                body = call_bytes.force_encoding('UTF-8').scrub
+                if (parsed = conversation.parse_calls(body))
+                  parsed.each do |call|
+                    yield :tool_calls, [call.merge(index: calls)]
+                    calls += 1
+                  end
+                  answered = true
+                else
+                  throw :stop, 'stop' unless output.write("<tool_call>#{body}</tool_call>")
+                end
+                call_bytes = nil
+                live_update(tool: '')
+              elsif call_bytes
+                call_bytes << piece
+                if call_bytes.size < 200 && (name = call_bytes.dup.force_encoding('UTF-8').scrub[/<function=([^>\n]+)>/, 1])
+                  live_update(tool: name.strip)
+                end
+                if guard && (hit = guard.call(piece.dup.force_encoding('UTF-8').scrub))
+                  throw :segment, [:end, hit]
+                end
+              elsif id == @tool_start && tools
+                output.finish
+                if thinking
+                  # A call written inside the thinking is run as a call (PolyStrata's reasoning-call handling):
+                  # otherwise the model waits for a result that never comes and the reply ends empty.
+                  thinking = false
+                  field = :content
+                end
+                output = Output.new(stops, &emit)
+                call_bytes = +''.b
+                guard&.call_start
+              elsif thinking && id == @end_thinking
+                output.finish
+                field = :content
+                thinking = false
+                output = Output.new(stops, &emit)
+              else
+                throw :stop, 'stop' unless output.write(piece)
+                if thinking
+                  thought += 1
+                  throw :segment, [:wrap, "thinking budget of #{budget} tokens reached"] if budget && thought >= budget
+                  if guard && thought >= next_check
+                    next_check = thought + (reasoning.size > 40_000 ? 512 : LoopGuard::LOOP_CHECK_EVERY)
+                    coverage = LoopGuard.reasoning_coverage(reasoning)
+                    hesitation = LoopGuard.hesitation_score(reasoning)
+                    deferred = LoopGuard.deferrals(reasoning)
+                    if coverage >= LoopGuard::LOOP_COVERAGE || hesitation >= LoopGuard::LOOP_HESITATION ||
+                       deferred >= LoopGuard::LOOP_DEFERRALS
+                      why = format('reasoning loop (coverage %.3f, hesitation %.3f, %d announced actions)', coverage, hesitation, deferred)
+                      throw :segment, [wraps.zero? ? :loop_wrap : :end, why]
+                    end
+                  end
+                end
+              end
             end
-            call_bytes = nil
-          elsif call_bytes
-            call_bytes << Vocab.piece(@vocab,id)
-          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
-            output.finish
-            output = Output.new(stops, &emit)
-            call_bytes = +''.b
-          elsif thinking && id == @end_thinking
-            output.finish
+            :done
+          end
+          kind, why = action == :done ? [:done, nil] : action
+          case kind
+          when :end
+            warn "[citron] loop guard: #{why} at #{used} tokens; reply ended"
+            ended = why
+            break
+          when :wrap, :loop_wrap
+            extra = Vocab.tokens(@vocab, LoopGuard::REASONING_WRAP_UP)
+            break if limit - used - extra.size < 1
+            output.finish # still in the thinking: no answer guard runs here
+            yield :reasoning_content, LoopGuard::REASONING_WRAP_UP.split("\n</think>").first
             field = :content
             thinking = false
             output = Output.new(stops, &emit)
+            wraps += 1 if kind == :loop_wrap
+            budget = nil
+            warn "[citron] #{why} at #{used} tokens: wrapping up the thinking so the model answers"
+            history = continuation(history, seg) + extra
+            used = history.size - ids.size
+            segment_timings = Timings.new
           else
-            throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
+            # 2026-12-15 (a local project): twice a long file write ended with the end-of-reply token in
+            # the middle of the file content (20388 and 37859 tokens into the reply). The open call could not be
+            # parsed, so it reached OpenCode as text, nothing was written and the model rewrote the whole file in
+            # later turns. An end of reply inside an open tool call is never a finished answer: continue the same
+            # call from where it stopped, with a fresh draw for the next token, up to CALL_RESUMES times.
+            if call_bytes && call_resumes < CALL_RESUMES && used < limit
+              call_resumes += 1
+              warn "[citron] the reply ended inside an open tool call (#{call_bytes.bytesize} bytes written): continuing the call (#{call_resumes}/#{CALL_RESUMES})"
+              history = continuation(history, seg)
+              used = history.size - ids.size
+              segment_timings = Timings.new
+              next
+            end
+            if thinking && !close_retried && calls.zero? && !answered && call_bytes.nil? && used < limit
+              close_retried = true
+              extra = Vocab.tokens(@vocab, LoopGuard::REASONING_CLOSE)
+              if limit - used - extra.size >= 1
+                output.finish
+                field = :content
+                thinking = false
+                output = Output.new(stops, &emit)
+                warn '[citron] the reply ended inside its thinking with no answer: closing the thinking once and continuing'
+                history = continuation(history, seg) + extra
+                used = history.size - ids.size
+                segment_timings = Timings.new
+                next
+              end
+            end
+            break
           end
         end
-        throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
-        output.finish
-        if timings.predicted_n == limit
+        # The last text flushed can still trip the answer guard; that only changes the finish reason.
+        late = catch(:segment) do
+          throw :stop, 'stop' if call_bytes && !ended && !output.write('<tool_call>'.b + call_bytes)
+          output.finish
+          nil
+        end
+        ended ||= late&.last
+        if ended || used >= limit
           'length'
         elsif calls.positive?
           'tool_calls'
@@ -364,6 +655,100 @@ module Citron
       end
       [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
+    end
+
+    # Work Plan board: prompt_read / prompt_total / reused / prefill_tok_s under bottleneck.details, as PolyStrata sends.
+    def read_progress(history)
+      total = history.size
+      started = nil
+      reported = 0
+      lambda do |read, reused|
+        # The first call comes before anything is read (read == reused); timing from the first finished batch
+        # gave rates like 4095968811 tok/s.
+        started ||= clock
+        rate = started && read > reused ? ((read - reused) / (clock - started)).round : nil
+        details = {prompt_read: [read, total].min, prompt_total: total, reused: reused, prefill_tok_s: rate}
+        live_update(phase: 'reading', prompt_total: total, prompt_read: [read, total].min,
+                    bottleneck: {summary: rate ? "reading the prompt at #{rate} tok/s" : 'reading the prompt', details: details})
+        if read.zero?
+          warn format('[citron] reading %d prompt tokens', total)
+        elsif read + 1 >= total || read - reported >= 1024
+          reported = read
+          warn format('[citron] reading the prompt: %d of %d tokens%s', [read, total].min, total,
+                      rate&.positive? ? " at #{rate} tok/s" : '')
+        end
+      end
+    end
+
+    UNCUT_STOPS = 3
+
+    # End of the first system turn (effort header, tools): the static prefix every request of a session shares.
+    # Places in this prompt where the next request of the conversation is likely to part from it, so the cache keeps
+    # a checkpoint there (the recurrent layers can only go back to a saved place):
+    # - the trailing effort turn (CITRON_EFFORT_END): the next request has the reply and new messages where this
+    #   prompt had its effort line, so every turn used to go back to the 8K grid and read up to 8K tokens again;
+    # - the last assistant turn before it: reasoning-trim cuts that turn's thinking once a newer one exists.
+    def turn_stops(ids)
+      starts, ends = [], []
+      ids.each_with_index do |id, i|
+        starts << i if id == @im_start && i + 1 < ids.size
+        ends << i if id == @end_thinking
+      end
+      return [] if starts.size < 2
+      role = ->(i) { Vocab.piece(@vocab, ids[i + 1]).to_s }
+      closing = starts.last
+      closing = starts[-2] if role.(closing).start_with?('assistant')
+      stops = []
+      stops << closing if role.(closing).start_with?('system')
+      before = starts.select { |i| i < closing }.reverse.find { |i| role.(i).start_with?('assistant') }
+      stops << before if before
+      # 2026-12-16 15:39: reasoning-trim keeps a step's thinking whole while it is the open plan, and cuts it once a
+      # later step writes a file. That step sat 15K tokens before the prompt's end, with no checkpoint near it, so
+      # the cut went back to the 8K grid: 59,588 tokens read again (32 s). The earlier assistant turns whose
+      # thinking is still long and uncut are the next places a request can part, so they get a checkpoint too when
+      # the prompt is read through them (the newest UNCUT_STOPS of them).
+      uncut = starts.select { |i| i < (before || closing) && role.(i).start_with?("assistant") }.reverse.lazy.select do |i|
+        finish = ends.bsearch { |e| e > i } or next false
+        next false if finish - i < 600
+        head = ids[i + 2, 10].map { |t| Vocab.piece(@vocab, t).to_s }.join
+        !head.include?('[reasoning-trim]')
+      end
+      stops.concat(uncut.first(UNCUT_STOPS))
+      stops.select { |i| i.positive? && i < ids.size - 1 }
+    rescue StandardError
+      []
+    end
+
+    # Where the system turns end: the start of the first user, assistant or tool turn. The chat template opens with
+    # its own system block (tools and effort) and OpenCode's ~25K-token instructions follow as a second system
+    # message, so the end of the first block covered only the tools. Conversations that share the instructions part
+    # here, and the prompt cache keeps a branch checkpoint at this place.
+    def prefix_end(ids)
+      ids.each_with_index do |id, i|
+        next unless id == @im_start && i.positive? && i + 1 < ids.size
+        role = Vocab.piece(@vocab, ids[i + 1]).to_s
+        return (i + 1 < ids.size - 1 ? i : nil) unless role.start_with?('system')
+      end
+      nil
+    rescue StandardError
+      i = ids.index(@im_end)
+      i && i + 2 < ids.size ? i + 2 : nil
+    end
+
+    EFFORT_NAMES = {'none' => 'off', 'off' => 'off', 'minimal' => 'low', 'low' => 'low', 'medium' => 'high',
+                    'high' => 'high', 'xhigh' => 'xhigh', 'max' => 'xhigh'}.freeze
+
+    # An end of reply inside an open tool call is continued this many times (run_completion).
+    CALL_RESUMES = 4
+
+    # The token history for the next pass: what this pass emitted, plus any draft tokens the device already
+    # committed after the cut (so the cached state is reused instead of read again), up to a thinking end or call.
+    def continuation(history, seg)
+      cur = history + seg
+      live = @cache.live_tokens
+      return cur unless live.size > cur.size && live[0, cur.size] == cur
+      extra = live[cur.size..].take_while { |t| t != @end_thinking && t != @tool_start && !Vocab.eog?(@vocab, t) }
+      cur + extra
     end
   end
 end
