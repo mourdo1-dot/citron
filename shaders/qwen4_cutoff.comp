@@ -6,6 +6,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
 layout(push_constant) uniform Params { uint scores,selected,last,position,keep,stride,first; } p;
 shared uint coarse[8][256], greater_count;
+shared uint ordered_ties[2048];
 #else
 layout(push_constant) uniform Params {
     uint op,scores,selected,last,position,keep,tile_bins,cutoff;
@@ -107,6 +108,34 @@ void main() {
         barrier();
     }
 #ifdef PROMPT
+    if(n<=65536u && (gl_SubgroupSize==32u || gl_SubgroupSize==64u)) {
+        // Adapt the 890M ordered ballot path to 65,536 pools. Reuse the
+        // coarse bins for strict winners; use one more plane for ties.
+        for(uint base=0;base<n;base+=256) {
+            uint i=base+lane,v=i<n ? w[scores+i] : 0;
+            uvec4 high=subgroupBallot(i<n && v>threshold);
+            uvec4 ties=subgroupBallot(i<n && v==threshold);
+            if(gl_SubgroupInvocationID%32==0 && i<n) {
+                uint j=i/32, slice=gl_SubgroupInvocationID/32;
+                coarse[j/256][j%256]=high[slice];
+                ordered_ties[j]=ties[slice];
+            }
+        }
+        barrier();
+        uint words=(n+31)/32,a=words*lane/256,b=words*(lane+1)/256,ng=0,ne=0;
+        for(uint j=a;j<b;j++) {
+            ng+=bitCount(coarse[j/256][j%256]);
+            ne+=bitCount(ordered_ties[j]);
+        }
+        uint g=prefix_count(ng);
+        barrier();
+        if(lane==255) greater_count=g+ng;
+        uint e=prefix_count(ne)+greater_count;
+        for(uint j=a;j<b;j++) {
+            for(uint h=coarse[j/256][j%256];h!=0;h&=h-1) w[selected+g++]=j*32+uint(findLSB(h));
+            for(uint t=ordered_ties[j];t!=0 && e<p.keep;t&=t-1) w[selected+e++]=j*32+uint(findLSB(t));
+        }
+    } else {
     // Emit scores above the cutoff in input order, then as many ties as fit.
     uint a=n*lane/256,b=n*(lane+1)/256,ng=0,ne=0;
     for(uint i=a;i<b;i++) {
@@ -122,6 +151,7 @@ void main() {
         uint v=w[scores+i];
         if(v>threshold) w[selected+g++]=i;
         else if(v==threshold && e<p.keep) w[selected+e++]=i;
+    }
     }
 #else
     if(lane==0) w[p.cutoff]=threshold;

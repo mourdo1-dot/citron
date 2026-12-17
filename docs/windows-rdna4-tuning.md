@@ -69,6 +69,37 @@ The alternative pooled-attention residency, routed/backbone shader layouts, and
 other experimental branches without repeatable wins were not installed and
 are not part of this source export.
 
+## Wide prefill and long-context attention
+
+Two later, separately reviewable changes are adapted from
+[Horrified-dev’s prefill tiling](https://github.com/horrified-dev/citron/commit/7833fdfa97338ed1d6555064150be3dfac4f10d3)
+and [Masahito's ordered attention masks](https://github.com/masahitojp/citron/commit/702a66b).
+The mask path is used only for prompt selection of up to 65,536 pools with
+32- or 64-lane subgroups; other cases use the prior selector. It preserves
+pool scores, order, tie handling and the attention budget. These changes do
+not alter quantization, context limits, expert following or DFlash2 settings.
+
+RX 9060 XT 16 GB, Qwen4 35B-A3B IQ3_XXS, Q8 DFlash2 drafter, Vulkan,
+262,144 context and 4,096 prefill batch. Rates are tokens/s. Stock and
+each isolated variant ran twice in counterbalanced order; the combined
+column is a single smoke run, not a separately repeated benchmark.
+
+| Workload | Stock | Tiling only | Masks only | Combined smoke |
+| --- | ---: | ---: | ---: | ---: |
+| 37K fresh prefill | 2,114 | 2,277 | 2,132 | 2,280 |
+| 11.5K new, 167K cached | 1,507 | 1,579 | 1,571 | 1,633 |
+| 1.1K new, 167K cached | 785 | 841 | 894 | 943 |
+| Synthetic fixed-output decode | 202 | 202 | 205 | 204 |
+
+Tested output hashes matched stock; the combined build also passed local
+vision and structured tool-call smoke tests. The GPU mask tests matched
+the CPU reference, including ties and the full 256K boundary. Long-cache
+benchmarks used a copied synthetic fixture with a test-only compatibility
+hook. Production keeps its existing cache fingerprint checks; an old
+shader build's server cache may need to be rebuilt from the chat history.
+The experimental incremental KV save is not included: it cut write volume
+but was slower than stock on the measured follow-up.
+
 ## Local setup
 
 See the project README for Windows build prerequisites and its pinned Git

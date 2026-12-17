@@ -40,7 +40,7 @@ See [commit provenance and measured changes](docs/windows-rdna4-tuning.md), [inh
 Use RubyInstaller with MSYS2 UCRT64, Rake, CMake, Ninja, GNU Make, an OpenMP-capable C/C++ toolchain, Vulkan headers/loader, `glslc`, SPIR-V Tools, Git LFS and `unzip`. Install the Ruby `webrick` gem for HTTP serving. Run the build with the UCRT tools on your PATH.
 
 ```powershell
-git clone --branch windows-rdna4 https://github.com/mourdo1-dot/citron.git
+git clone --branch windows-rdna4-review https://github.com/mourdo1-dot/citron.git
 cd citron
 git submodule update --init --recursive
 rake
@@ -62,6 +62,8 @@ ruby bin/citron --listen 127.0.0.1:8081 --alias citron-256k `
 ```
 
 Set your client's OpenAI-compatible base URL to `http://127.0.0.1:8081/v1` and use the `citron-256k` model ID. The endpoint is deliberately loopback-only and has no authentication. If the driver reports less VRAM, try a lower context or batch before raising the VRAM budget. The 90% setting is the test PC's setting, not a universal recommendation.
+
+The later [prefill-kernel A/B results](docs/windows-rdna4-tuning.md#wide-prefill-and-long-context-attention) cover two additional source commits. Keep old server cache files backed up when changing shader builds; the default compatibility check still applies.
 
 ### Reproduce a comparison
 
