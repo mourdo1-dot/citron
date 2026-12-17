@@ -74,6 +74,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--slot-save-path DIR', 'Directory for /slots/0?action=save|restore session files') do |dir|
+    server_options[:slot_save_path] = dir
+  end
   opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
   # strata-vision was replaced by upstream's mmproj encoder; launchers that still pass this keep working.
   opts.on('--vision-exe PATH', '(ignored: images are read in-process from --mmproj)') { warn '[citron] --vision-exe is ignored: images are read in-process from --mmproj' }
