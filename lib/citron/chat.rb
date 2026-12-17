@@ -111,7 +111,49 @@ module Citron
     # not parsing special tokens, so that a message can mention <|im_end|>
     # without ending itself. Without such mentions, the tokens are those of the
     # unmarked prompt tokenized whole.
-    def self.tokens(vocab, specials, marked)
+    # Per-server cache of exact, already delimited tokenizer inputs. It never
+    # changes where ordinary text is split or which special tokens are accepted.
+    class TokenFragments
+      MAX_BYTES = 16 * 1024 * 1024
+      MAX_ENTRIES = 4096
+      MAX_FRAGMENT = 2 * 1024 * 1024
+
+      def initialize(vocab)
+        @vocab = vocab
+        @entries = {}
+        @bytes = 0
+        @lock = Mutex.new
+      end
+
+      def tokens(text)
+        return Vocab.tokens(@vocab, text, false, false) if text.bytesize > MAX_FRAGMENT
+        @lock.synchronize do
+          if (entry = @entries.delete(text))
+            @entries[entry[0]] = entry
+            return entry[1]
+          end
+        end
+        ids = Vocab.tokens(@vocab, text, false, false)
+        size = text.bytesize + ids.size * 8 + 160
+        return ids if size > MAX_BYTES
+        @lock.synchronize do
+          if (entry = @entries.delete(text))
+            @entries[entry[0]] = entry
+            return entry[1]
+          end
+          while @entries.length >= MAX_ENTRIES || @bytes + size > MAX_BYTES
+            _, evicted = @entries.shift
+            @bytes -= evicted.last
+          end
+          key = (String.new(capacity: text.bytesize, encoding: text.encoding) << text).freeze
+          @entries[key] = [key, ids.freeze, size]
+          @bytes += size
+        end
+        ids
+      end
+    end
+
+    def self.tokens(vocab, specials, marked, fragments = nil)
       text = +''.b
       spans = []
       position = 0
@@ -155,7 +197,8 @@ module Citron
       head, tail = ids.first(cut), ids.drop(cut + bare.size)
       head + pieces.flat_map do |piece|
         next [piece] if piece.is_a?(Integer)
-        Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
+        fragment = text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8)
+        fragments ? fragments.tokens(fragment) : Vocab.tokens(vocab, fragment, false, false)
       end + tail
     end
 

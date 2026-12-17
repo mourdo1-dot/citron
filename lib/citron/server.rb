@@ -8,6 +8,44 @@ require_relative 'loop_guard'
 require_relative 'gpu_sensors'
 require_relative 'context_fit'
 
+# Server mode reads GGUF metadata more than once. Ignore the same unused
+# string-array payloads as GGUF#value, but scan bounded chunks instead of
+# seeking once per vocabulary entry. The serving/session fingerprint is unchanged.
+module Citron
+  module BufferedGgufHeader
+    private
+
+    def value(type, keep_array: false)
+      return super unless type == 9
+      element = number(4)
+      length = number(10)
+      if element != 8
+        return read(length * GGUF::SIZES.fetch(element)).unpack(GGUF::FORMATS.fetch(element) + '*') if keep_array
+        @io.seek(length * GGUF::SIZES.fetch(element), IO::SEEK_CUR)
+        return {array_length: length}
+      end
+      pos = @io.pos
+      base = pos
+      buffer = ''.b
+      length.times do
+        at = pos - base
+        if at + 8 > buffer.bytesize
+          @io.seek(pos, IO::SEEK_SET)
+          base = pos
+          buffer = @io.read(64 * 1024) || ''.b
+          at = 0
+          raise EOFError if buffer.bytesize < 8
+        end
+        pos += 8 + buffer.unpack1('Q<', offset: at)
+      end
+      @io.seek(pos, IO::SEEK_SET)
+      {array_length: length}
+    end
+  end
+end
+Citron::GGUF.prepend(Citron::BufferedGgufHeader) unless ENV['CITRON_BUFFERED_GGUF'] == '0'
+
+
 module Citron
   class Server
     # Prepare the exact graph the first request would use. No dummy prompt,
@@ -136,6 +174,7 @@ module Citron
       @name = model_id || alias_name || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
+      @token_fragments = Chat::TokenFragments.new(@vocab) unless ENV['CITRON_TOKEN_FRAGMENTS'] == '0'
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
       @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
@@ -390,18 +429,18 @@ module Citron
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-      ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+      ids = chat ? Chat.tokens(@vocab, @specials, text, @token_fragments) : Vocab.tokens(@vocab, text)
       if chat && conversation.images.empty?
         summary = LoopGuard.summary_request?(data['messages'])
         reserve = summary ? 16384 : 1024
         if ids.length > @capacity - reserve
           before = ids.length
           messages, steps, = ContextFit.fit(data['messages'], @capacity - reserve, summary: summary) do |list|
-            Chat.tokens(@vocab, @specials, Chat.new(list, data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling)).length
+            Chat.tokens(@vocab, @specials, Chat.new(list, data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling), @token_fragments).length
           end
           conversation = Chat.new(messages, data.fetch('tools',[]), data.fetch('tool_choice','auto'))
           text = conversation.prompt(sampling)
-          ids = Chat.tokens(@vocab, @specials, text)
+          ids = Chat.tokens(@vocab, @specials, text, @token_fragments)
           warn format('[citron] prompt of %d tokens is over the %d-token context: %s -> %d tokens',
                       before, @capacity, steps.join(', '), ids.length)
         end
