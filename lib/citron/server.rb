@@ -103,6 +103,32 @@ module Citron
 end
 
 module Citron
+  # Read startup tensor regions in GGUF file order. Destination offsets and
+  # native packing are unchanged; the original keyed order is retained.
+  module ServerWeightFileOrder
+    module OrderedValues
+      def each_value
+        return enum_for(:each_value) unless block_given?
+        values.sort_by { |_,tensor,_| tensor.offset }.each { |value| yield value }
+        self
+      end
+    end
+
+    module GraphRun
+      def run(...)
+        if Gem.win_platform? && ENV['CITRON_WEIGHT_FILE_ORDER'] != 'off' &&
+           is_a?(Qwen4VerifierGraph) && !@owner && @weights &&
+           !@weights.singleton_class.ancestors.include?(OrderedValues)
+          @weights.singleton_class.prepend(OrderedValues)
+        end
+        super
+      end
+    end
+  end
+  Graph.prepend(ServerWeightFileOrder::GraphRun)
+end
+
+module Citron
   class Server
     # Prepare the exact graph the first request would use. No dummy prompt,
     # generation, cache eviction or change to the session file fingerprint.
