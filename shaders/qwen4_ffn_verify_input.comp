@@ -15,15 +15,15 @@ void main() {
         uint x=p.x+t*2048+lane;
         vec2 sums=vec2(0);
         [[unroll]] for(uint i=0;i<2048;i+=64) {
-            sums.x+=uintBitsToFloat(w[weight+i])*uintBitsToFloat(w[x+i]);
-            sums.y+=uintBitsToFloat(w[weight+i+32])*uintBitsToFloat(w[x+i+32]);
+            sums.x=fma(uintBitsToFloat(w[weight+i]),uintBitsToFloat(w[x+i]),sums.x);
+            sums.y=fma(uintBitsToFloat(w[weight+i+32]),uintBitsToFloat(w[x+i+32]),sums.y);
         }
-        float v=sums.x+sums.y;
-        v+=subgroupShuffleXor(v,16);
-        v+=subgroupShuffleXor(v,8);
-        v+=subgroupShuffleXor(v,4);
-        v+=subgroupShuffleXor(v,2);
-        v+=subgroupShuffleXor(v,1);
+        precise float s32=sums.x+sums.y;
+        precise float s16=s32+subgroupShuffleXor(s32,16);
+        precise float s8=s16+subgroupShuffleXor(s16,8);
+        precise float s4=s8+subgroupShuffleXor(s8,4);
+        precise float s2=s4+subgroupShuffleXor(s4,2);
+        precise float v=s2+subgroupShuffleXor(s2,1);
         if(lane==0) w[p.logits+257*t+row]=floatBitsToUint(v);
     } else {
         uint block=row-257;

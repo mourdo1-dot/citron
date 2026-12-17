@@ -25,6 +25,7 @@ layout(constant_id=0) const uint format=44;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TILE*36], b_tile[TILE*36];
 #include "qwen4_matrix_half.glsl"
+#include "wmma_layout.glsl"
 void main() {
     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
@@ -91,7 +92,7 @@ void main() {
     }
 #ifdef FUSE_HC
     [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=token+(wave/2)*32+i*16+2*e+lane/16,c=channel+(wave%2)*16+lane%16;
+        uint t=token+(wave/2)*32+i*16+WMMA_ACC_ROW(e,lane),c=channel+(wave%2)*16+lane%16;
         float mixed=0.0;
         [[unroll]] for(uint stream=0;stream<4;stream++) {
             float x=uintBitsToFloat(w[p.x+(t*4+stream)*2048+c]);
@@ -101,7 +102,7 @@ void main() {
     }
 #else
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+WMMA_ACC_ROW(e,lane),r=row+(wave/2)*32+j*16+lane%16;
         uint at=t*p.rows+r;
         float v=acc[i*2+j][e];
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);

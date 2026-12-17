@@ -35,14 +35,14 @@ void main() {
         for(uint k=0;k<count;k++) {
             vec4 partial[2];
             [[unroll]] for(uint side=0;side<2;side++) {
-                vec4 s=vec4(0);
+                precise vec4 s=vec4(0);
                 [[dont_unroll]] for(uint j=0;j<4;j++) {
                     vec2 key=unpackHalf2x16(keys[k][j*16+side*8+lane]);
                     [[unroll]] for(uint h=0;h<4;h++) s[h]+=dot(key,query[side][h][j]);
                 }
                 partial[side]=s;
             }
-            vec4 s=partial[0]+partial[1];
+            precise vec4 s=partial[0]+partial[1];
             [[unroll]] for(uint step=4;step!=0;step/=2) s+=subgroupShuffleDown(s,step);
             if(lane==0) {
                 s=max(s,vec4(0));

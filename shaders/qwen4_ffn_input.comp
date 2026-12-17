@@ -24,15 +24,15 @@ void main() {
         barrier();
         if(lane<64) {
             float v=0;
-            [[unroll]] for(uint i=lane;i<2048;i+=64) v+=row_weights[i]*row_input[i];
+            [[unroll]] for(uint i=lane;i<2048;i+=64) v=fma(row_weights[i],row_input[i],v);
             partial[lane]=v;
         }
         barrier();
         if(lane==0) {
-            float s[32];
+            precise float s[32];
             [[unroll]] for(uint i=0;i<32;i++) s[i]=partial[i]+partial[i+32];
             [[unroll]] for(uint d=16;d>0;d/=2)
-                [[unroll]] for(uint i=0;i<d;i++) s[i]=s[i]+s[i+d];
+                [[unroll]] for(uint i=0;i<d;i++) { precise float next=s[i]+s[i+d]; s[i]=next; }
             w[p.logits+257*t+row]=floatBitsToUint(s[0]);
         }
     } else if(lane<64) {

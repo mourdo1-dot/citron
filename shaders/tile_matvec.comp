@@ -55,7 +55,7 @@ void main() {
         second+=expert_id*p.second_stride;
     }
     uint blocks=p.cols/32;
-    vec2 sum[TOKEN_TILE];
+    precise vec2 sum[TOKEN_TILE];
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=vec2(0);
     for(uint i=lane;i<blocks;i+=width) {
         uint col=32*i,index=row*blocks+i,tile=index/32,packed_lane=index%32;
@@ -106,13 +106,13 @@ void main() {
 #else
         uint output_row=expert ? job : token+t;
 #endif
-        vec2 value;
+        precise vec2 value;
         if(width==8) value=subgroupClusteredAdd(sum[t],8);
         else if(width==16) value=subgroupClusteredAdd(sum[t],16);
         else value=subgroupClusteredAdd(sum[t],32);
         if(lane==0) {
             if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token+t]);
-            float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
+            precise float v=second_format==0 ? value.x : (value.x/(1.0+exp(-value.x)))*value.y;
             if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
             // The LangFix output-head variant uses these two expert-only
             // operands for the packed class map and per-position bias.

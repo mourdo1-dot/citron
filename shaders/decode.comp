@@ -51,16 +51,20 @@ float silu(float x) { return x * sigmoid(x); }
 void norm() {
     uint base = p.a + row*p.d;
     float ss = 0;
-    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
-    float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
-    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
+    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss = fma(x, x, ss); }
+    precise float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
+    for (uint t=lane; t<p.d; t+=64) {
+        precise float scaled = readf(base+t)*inv;
+        precise float outv = scaled*readf(p.b+row*p.f+t);
+        put(p.c+row*p.d+t, outv);
+    }
 }
 void convolution() {
     if (idx >= p.e) return;
     uint hist = p.c + idx*3, filter_at = p.b + idx*4;
     float x = readf(p.a + idx);
-    float val = x * readf(filter_at+3);
-    for (uint t=0; t<3; ++t) val += readf(hist+t)*readf(filter_at+t);
+    precise float val = x * readf(filter_at+3);
+    for (uint t=0; t<3; ++t) val = fma(readf(hist+t), readf(filter_at+t), val);
     w[hist] = w[hist+1]; w[hist+1] = w[hist+2]; put(hist+2,x);
 #if defined(QWEN4) && defined(PROMPT)
     if(p.m!=0 && token<p.n)
@@ -74,10 +78,10 @@ void convolution() {
 void prompt_convolution() {
     if(idx>=p.e) return;
     uint at=p.a+idx, filter_at=p.b+idx*4;
-    float val=readf(at)*readf(filter_at+3);
+    precise float val=readf(at)*readf(filter_at+3);
     for(uint i=0;i<3;i++) {
         float x=token+i<3 ? readf(p.c+idx*3+token+i) : readf(at-(3-i)*p.f);
-        val+=x*readf(filter_at+i);
+        val=fma(x,readf(filter_at+i),val);
     }
     put(p.d+idx,silu(val));
 }

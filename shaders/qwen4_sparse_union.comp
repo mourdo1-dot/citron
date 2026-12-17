@@ -1,0 +1,83 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+// The pool lists of two consecutive prompt tokens merged into one list, for
+// qwen4_sparse_pair.comp (after Avalon's k_qattn_pair_union, MIT).
+//
+// Output, per pair: word 0 = entry count, then one word per pool:
+//   pool | maskA << 24 | maskB << 28
+// where a mask bit c says cell 4*pool+c belongs to that token's selection.
+// Token A's entries come first, in A's own order, so token A sees its cells in
+// exactly the tiles qwen4_sparse_gated uses; B's other pools follow in B's order.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint last,selected,selection_stride,list,list_stride,first,batch; } p;
+
+const uint EMPTY=0xffffffffu, TABLE=2048u;
+shared uint keys[TABLE], slot[TABLE], bmask[1024], waves[32], total;
+
+uint lane=gl_LocalInvocationIndex;
+
+// Items in preceding lanes across the workgroup; `total` receives the sum.
+uint prefix_count(uint c) {
+    uint prefix=subgroupExclusiveAdd(c), sum=subgroupAdd(c);
+    if(subgroupElect()) waves[gl_SubgroupID]=sum;
+    barrier();
+    uint all=0;
+    for(uint i=0;i<gl_NumSubgroups;i++) { if(i<gl_SubgroupID) prefix+=waves[i]; all+=waves[i]; }
+    if(lane==0) total=all;
+    barrier();
+    return prefix;
+}
+
+uint hash(uint pool) { return (pool*2654435761u)>>21; }
+
+void main() {
+    uint pair=p.first+gl_WorkGroupID.x, a=2*pair, b=a+1;
+    bool has_b=b<p.batch;
+    uint last_a=w[p.last+a], n_a=(last_a+4)/4, full_a=(last_a+1)/4, rem_a=(last_a+1)%4;
+    uint last_b=has_b ? w[p.last+b] : 0u;
+    uint n_b=has_b ? (last_b+4)/4 : 0u, full_b=(last_b+1)/4, rem_b=(last_b+1)%4;
+    uint sel_a=p.selected+a*p.selection_stride, sel_b=p.selected+b*p.selection_stride;
+    uint dst=p.list+gl_WorkGroupID.x*p.list_stride;
+
+    for(uint i=lane;i<TABLE;i+=256) keys[i]=EMPTY;
+    for(uint i=lane;i<n_a;i+=256) bmask[i]=0u;
+    barrier();
+    for(uint i=lane;i<n_a;i+=256) {
+        uint pool=w[sel_a+i], h=hash(pool);
+        for(;;) {
+            uint prev=atomicCompSwap(keys[h],EMPTY,pool);
+            if(prev==EMPTY) { slot[h]=i; break; }
+            h=(h+1u)&(TABLE-1u);
+        }
+    }
+    barrier();
+    // B's pools: mark the ones A has, append the rest in B's order.
+    uint appended=0;
+    for(uint base=0;base<n_b;base+=256) {
+        uint i=base+lane, pool=0u, mask=0u;
+        bool only=false;
+        if(i<n_b) {
+            pool=w[sel_b+i];
+            mask=i<full_b ? 15u : (1u<<rem_b)-1u;
+            uint h=hash(pool);
+            for(;;) {
+                uint k=keys[h];
+                if(k==pool) { atomicOr(bmask[slot[h]],mask); break; }
+                if(k==EMPTY) { only=true; break; }
+                h=(h+1u)&(TABLE-1u);
+            }
+        }
+        uint at=prefix_count(only ? 1u : 0u);
+        if(only) w[dst+1u+n_a+appended+at]=pool|(mask<<28);
+        appended+=total;
+        barrier();
+    }
+    barrier();
+    for(uint i=lane;i<n_a;i+=256) {
+        uint mask=i<full_a ? 15u : (1u<<rem_a)-1u;
+        w[dst+1u+i]=w[sel_a+i]|(mask<<24)|(bmask[i]<<28);
+    }
+    if(lane==0) w[dst]=n_a+appended;
+}

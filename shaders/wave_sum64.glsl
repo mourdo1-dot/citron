@@ -9,16 +9,19 @@ SUM64_TYPE sum64(SUM64_TYPE x) {
         if(gl_SubgroupSize==32) {
             scratch[lane]=x;
             barrier();
-            x=scratch[lane%32]+scratch[32+lane%32];
+            precise SUM64_TYPE s32=scratch[lane%32]+scratch[32+lane%32];
+            x=s32;
             barrier();
         } else {
-            x+=subgroupShuffleXor(x,32);
+            precise SUM64_TYPE s32=x+subgroupShuffleXor(x,32);
+            x=s32;
         }
-        x+=subgroupShuffleXor(x,16);
-        x+=subgroupShuffleXor(x,8);
-        x+=subgroupShuffleXor(x,4);
-        x+=subgroupShuffleXor(x,2);
-        return x+subgroupShuffleXor(x,1);
+        precise SUM64_TYPE s16=x+subgroupShuffleXor(x,16);
+        precise SUM64_TYPE s8=s16+subgroupShuffleXor(s16,8);
+        precise SUM64_TYPE s4=s8+subgroupShuffleXor(s8,4);
+        precise SUM64_TYPE s2=s4+subgroupShuffleXor(s4,2);
+        precise SUM64_TYPE s1=s2+subgroupShuffleXor(s2,1);
+        return s1;
     }
 #endif
     scratch[lane] = x;

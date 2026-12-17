@@ -15,14 +15,22 @@ vec4 read_columns(uint i) {
     return vec4(readf(i),readf(i+128),readf(i+256),readf(i+384));
 }
 vec4 reduce32(vec4 v) {
-    [[unroll]] for(uint step=16;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
+    [[unroll]] for(uint step=16;step>0;step>>=1) {
+        precise vec4 next=v+subgroupShuffleXor(v,step);
+        v=next;
+    }
     return v;
 }
 float inverse_norm(vec4 x) {
-    precise vec2 pair=fma(x.zw,x.zw,x.xy*x.xy);
-    float s=pair.x+pair.y;
-    [[unroll]] for(uint step=16;step>0;step>>=1) s+=subgroupShuffleXor(s,step);
-    return inversesqrt(s+uintBitsToFloat(p.eps));
+    precise vec2 xy_sq=x.xy*x.xy;
+    precise vec2 pair=fma(x.zw,x.zw,xy_sq);
+    precise float s=pair.x+pair.y;
+    [[unroll]] for(uint step=16;step>0;step>>=1) {
+        precise float next=s+subgroupShuffleXor(s,step);
+        s=next;
+    }
+    precise float sum_eps=s+uintBitsToFloat(p.eps);
+    return inversesqrt(sum_eps);
 }
 void main() {
     uint lane=gl_LocalInvocationIndex%32;
@@ -33,25 +41,36 @@ void main() {
     uint qi=p.input_at+(head%p.key_heads)*128+lane, ki=qi+p.key_heads*128;
     vec4 q=vec4(readf(qi),readf(qi+32),readf(qi+64),readf(qi+96));
     vec4 k=vec4(readf(ki),readf(ki+32),readf(ki+64),readf(ki+96));
-    float qs=inverse_norm(q)*inversesqrt(128.0), ks=inverse_norm(k);
-    float a=readf(p.alpha+head)+readf(p.dt_bias+head);
+    precise float qs=inverse_norm(q)*inversesqrt(128.0);
+    precise float ks=inverse_norm(k);
+    precise float a=readf(p.alpha+head)+readf(p.dt_bias+head);
     // Preserve the scalar kernel's FP32 softplus and decay rounding.
     const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
-    float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
-    float decay=exp2((readf(p.decay_weight+head)*LOG2E)*softplus);
+    precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
+    precise float sa=readf(p.decay_weight+head)*LOG2E;
+    precise float decay_arg=sa*softplus;
+    float decay=exp2(decay_arg);
     float beta=1.0/(1.0+exp(-readf(p.beta+head)));
     uint vi=p.input_at+256*p.key_heads+row;
     vec4 v=vec4(readf(vi),readf(vi+1),readf(vi+2),readf(vi+3));
 
     precise vec4 d0=s0*decay,d1=s1*decay,d2=s2*decay,d3=s3*decay;
-    precise vec4 left=fma(d2*k.z,vec4(ks),d0*k.x*ks);
-    precise vec4 right=fma(d3*k.w,vec4(ks),d1*k.y*ks);
-    vec4 err=(v-reduce32(left+right))*beta;
-    s0=fma(err*k.x,vec4(ks),d0); s1=fma(err*k.y,vec4(ks),d1);
-    s2=fma(err*k.z,vec4(ks),d2); s3=fma(err*k.w,vec4(ks),d3);
-    precise vec4 qleft=fma(s2*q.z,vec4(qs),s0*q.x*qs);
-    precise vec4 qright=fma(s3*q.w,vec4(qs),s1*q.y*qs);
-    vec4 outval=reduce32(qleft+qright);
+    precise vec4 d0k=d0*k.x, d1k=d1*k.y, d2k=d2*k.z, d3k=d3*k.w;
+    precise vec4 p0=d0k*ks, p1=d1k*ks;
+    precise vec4 left=fma(d2k,vec4(ks),p0);
+    precise vec4 right=fma(d3k,vec4(ks),p1);
+    precise vec4 lr=left+right;
+    precise vec4 vdiff=v-reduce32(lr);
+    precise vec4 err=vdiff*beta;
+    precise vec4 ek0=err*k.x, ek1=err*k.y, ek2=err*k.z, ek3=err*k.w;
+    s0=fma(ek0,vec4(ks),d0); s1=fma(ek1,vec4(ks),d1);
+    s2=fma(ek2,vec4(ks),d2); s3=fma(ek3,vec4(ks),d3);
+    precise vec4 s0q=s0*q.x, s1q=s1*q.y, s2q=s2*q.z, s3q=s3*q.w;
+    precise vec4 q0=s0q*qs, q1=s1q*qs;
+    precise vec4 qleft=fma(s2q,vec4(qs),q0);
+    precise vec4 qright=fma(s3q,vec4(qs),q1);
+    precise vec4 qlr=qleft+qright;
+    vec4 outval=reduce32(qlr);
     [[unroll]] for(uint i=0;i<4;i++) {
         uint dest=state+128*i;
         w[dest]=floatBitsToUint(s0[i]); w[dest+32]=floatBitsToUint(s1[i]);

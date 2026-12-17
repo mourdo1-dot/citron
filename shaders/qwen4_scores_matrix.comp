@@ -7,6 +7,7 @@
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena {uint w[];};
 #include "private_words.glsl"
+#include "wmma_layout.glsl"
 layout(push_constant) uniform Params { uint query,keys,scores,pos,keep,stride,count; } p;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared float sums[4][16][64];
@@ -24,8 +25,8 @@ void main() {
         }
         for(uint k=0;k<128;k+=16) {
             MAT(float16_t,gl_MatrixUseA) hi,lo;
-            [[unroll]] for(uint i=0;i<16;i++) {
-                float x=uintBitsToFloat(w[query+k+i]);
+            [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
+                float x=uintBitsToFloat(w[query+k+WMMA_AB_K(i,lane)]);
                 // Split at the binary16 significand boundary while both parts
                 // are still FP32. A half round trip can lose the correction.
                 float upper=uintBitsToFloat(floatBitsToUint(x)&0xffffe000u);
@@ -36,8 +37,8 @@ void main() {
             [[unroll]] for(uint j=0;j<4;j++) {
                 MAT(float16_t,gl_MatrixUseB) b;
                 uint off=p.keys+min(base+j*16+col,end-1)*64+k/2;
-                [[unroll]] for(uint i=0;i<8;i++) {
-                    f16vec2 pair=unpackFloat2x16(private_words[off+i]);
+                [[unroll]] for(uint i=0;i<WMMA_AB_LEN/2;i++) {
+                    f16vec2 pair=unpackFloat2x16(private_words[off+WMMA_AB_K(2*i,lane)/2]);
                     b[2*i]=pair.x; b[2*i+1]=pair.y;
                 }
                 acc[j]=coopMatMulAdd(hi,b,acc[j]);
@@ -45,7 +46,7 @@ void main() {
             }
         }
         [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8;e++)
-            sums[head][2*e+lane/16][j*16+col]=max(0,acc[j][e]+correction[j][e]*(1.0/1024.0));
+            sums[head][WMMA_ACC_ROW(e,lane)][j*16+col]=max(0,acc[j][e]+correction[j][e]*(1.0/1024.0));
         barrier();
         for(uint i=tid;i<16*64;i+=128) {
             uint t=first+i/64,pool=base+i%64;

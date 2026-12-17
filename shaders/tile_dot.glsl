@@ -52,12 +52,14 @@ uint xbase;
 float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,uint q,float scale) {
     if(format>=32) return compact_dot(weight,format-32,tile*32+lane,q,scale);
     if(format==BF16_RAW) {
-        float sum=0;
+        precise float sum=0;
         uint start=weight+(row*p.cols+col)/2;
         for(uint j=0;j<16;j++) {
             uint word=w[start+j];
-            sum+=dot(uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)),
-                     uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+            vec2 a=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
+            vec2 b=uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1]));
+            precise float d=fma(a.y,b.y,a.x*b.x);
+            sum+=d;
         }
         return sum;
     }
@@ -65,9 +67,13 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
         uint block=row*(p.cols/32)+col/32;
         uint base=weight+(format==F16 ? block*16 : block/32*512+block%32);
         uint stride=format==F16 ? 1 : 32;
-        float sum=0;
-        for(uint j=0;j<16;j++)
-            sum+=dot(unpackHalf2x16(w[base+j*stride]),uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+        precise float sum=0;
+        for(uint j=0;j<16;j++) {
+            vec2 a=unpackHalf2x16(w[base+j*stride]);
+            vec2 b=uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1]));
+            precise float d=fma(a.y,b.y,a.x*b.x);
+            sum+=d;
+        }
         return sum;
     }
     if(format==Q2) {

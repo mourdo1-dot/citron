@@ -16,9 +16,13 @@ shared float scratch[64];
 #endif
 void main() {
     uint rows=ROUTER_ROWS;
-    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
-    uint row=rows==1 ? gl_WorkGroupID.x : rows*(linear/gl_NumWorkGroups.y);
-    uint first=8*(rows==1 ? gl_WorkGroupID.y : linear%gl_NumWorkGroups.y);
+    // Workgroups run in x order, so neighbours take the next rows for the same
+    // eight tokens: the router matrix (2 MiB) stays in L2 and the activations
+    // are read from memory once. Walking all tokens for each row block read
+    // them once per block (32 times), which the 32 MiB Infinity Cache hid at
+    // batch 4096 but not at 8192 (3x slower per token).
+    uint row=rows*gl_WorkGroupID.x;
+    uint first=8*gl_WorkGroupID.y;
     float sums[ROUTER_ROWS][8];
     [[unroll]] for(uint r=0;r<rows;r++) [[unroll]] for(uint t=0;t<8;t++) sums[r][t]=0;
     for(uint i=lane;i<p.cols;i+=64) {
@@ -26,7 +30,7 @@ void main() {
         [[unroll]] for(uint r=0;r<rows;r++) weights[r]=uintBitsToFloat(private_words[p.weights+(row+r)*p.cols+i]);
         [[unroll]] for(uint t=0;t<8;t++) {
             float x=uintBitsToFloat(OPERAND_WORD(1,p.x,(first+t)*p.cols+i));
-            [[unroll]] for(uint r=0;r<rows;r++) sums[r][t]+=weights[r]*x;
+            [[unroll]] for(uint r=0;r<rows;r++) sums[r][t]=fma(weights[r],x,sums[r][t]);
         }
     }
     [[unroll]] for(uint r=0;r<rows;r++) [[unroll]] for(uint t=0;t<8;t++) {

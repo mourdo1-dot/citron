@@ -10,8 +10,9 @@ vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); 
 // A half-wave owns a complete value channel. Fold the contributions 32 and
 // 16 lanes apart locally, in the same order as the scalar recurrence.
 float reduce(vec4 x) {
-    float v=(x.x+x.z)+(x.y+x.w);
-    [[unroll]] for(uint step=8;step>0;step>>=1) v+=subgroupShuffleXor(v,step);
+    precise float a=x.x+x.z, b=x.y+x.w;
+    precise float v=a+b;
+    [[unroll]] for(uint step=8;step>0;step>>=1) { precise float next=v+subgroupShuffleXor(v,step); v=next; }
     return v;
 }
 void main() {
@@ -37,13 +38,17 @@ void main() {
             if(group+i>=valid) break;
             vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
             precise vec4 d0=s0*c.z, d1=s1*c.z;
-            precise vec4 pred=d0*k0*c.y;
-            pred=fma(d1*k1,vec4(c.y),pred);
-            float err=(values[i]-reduce(pred))*c.w;
-            s0=fma(err*k0,vec4(c.y),d0);
-            s1=fma(err*k1,vec4(c.y),d1);
-            precise vec4 proj=s0*queries0[i]*c.x;
-            proj=fma(s1*queries1[i],vec4(c.x),proj);
+            precise vec4 d0k=d0*k0, d1k=d1*k1;
+            precise vec4 pred=d0k*c.y;
+            pred=fma(d1k,vec4(c.y),pred);
+            precise float vdiff=values[i]-reduce(pred);
+            precise float err=vdiff*c.w;
+            precise vec4 ek0=err*k0, ek1=err*k1;
+            s0=fma(ek0,vec4(c.y),d0);
+            s1=fma(ek1,vec4(c.y),d1);
+            precise vec4 s0q=s0*queries0[i], s1q=s1*queries1[i];
+            precise vec4 proj=s0q*c.x;
+            proj=fma(s1q,vec4(c.x),proj);
             float y=reduce(proj);
             if(lane==0) w[p.result+(group+i)*128*p.vh+row]=floatBitsToUint(y);
         }

@@ -49,20 +49,25 @@ void main() {
             vec2 key=key_query[u].xy, query=key_query[u].zw;
             float qs=coeff[u].x, ks=coeff[u].y, decay=coeff[u].z, beta=coeff[u].w;
             precise vec2 d0=s0*decay,d1=s1*decay;
-            precise vec2 pred=d0*key.x*ks;
-            pred=fma(d1*key.y,vec2(ks),pred);
-            vec2 err=(values[u]-sum64(pred))*beta;
-            s0=fma(err*key.x,vec2(ks),d0);
-            s1=fma(err*key.y,vec2(ks),d1);
+            precise vec2 d0k=d0*key.x, d1k=d1*key.y;
+            precise vec2 pred=d0k*ks;
+            pred=fma(d1k,vec2(ks),pred);
+            precise vec2 vdiff=values[u]-sum64(pred);
+            precise vec2 err=vdiff*beta;
+            precise vec2 ek0=err*key.x, ek1=err*key.y;
+            s0=fma(ek0,vec2(ks),d0);
+            s1=fma(ek1,vec2(ks),d1);
 #ifdef VERIFY_ROWS
             // The output does not feed the state: reduce all rows together
             // after the loop, with sum64's tree.
-            precise vec2 outval=s0*query.x*qs;
-            outval=fma(s1*query.y,vec2(qs),outval);
+            precise vec2 s0q=s0*query.x, s1q=s1*query.y;
+            precise vec2 outval=s0q*qs;
+            outval=fma(s1q,vec2(qs),outval);
             partial[u]=outval;
 #elif !defined(COMMIT)
-            precise vec2 outval=s0*query.x*qs;
-            outval=fma(s1*query.y,vec2(qs),outval);
+            precise vec2 s0q=s0*query.x, s1q=s1*query.y;
+            precise vec2 outval=s0q*qs;
+            outval=fma(s1q,vec2(qs),outval);
             vec2 total=sum64(outval);
             if(lane==0) {
                 uint at=p.result+(group+u)*128*p.vh+row;

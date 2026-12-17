@@ -23,12 +23,13 @@ float silu(float x) { return x*sigmoid(x); }
 
 // sum64's QWEN4 tree: pair lanes 32 apart, then halve within 32 lanes.
 float tree64(uint r, uint half_index, uint lane) {
-    float x=squares[r][half_index][lane%32]+squares[r][half_index][32+lane%32];
-    x+=subgroupShuffleXor(x,16);
-    x+=subgroupShuffleXor(x,8);
-    x+=subgroupShuffleXor(x,4);
-    x+=subgroupShuffleXor(x,2);
-    return x+subgroupShuffleXor(x,1);
+    precise float s32=squares[r][half_index][lane%32]+squares[r][half_index][32+lane%32];
+    precise float s16=s32+subgroupShuffleXor(s32,16);
+    precise float s8=s16+subgroupShuffleXor(s16,8);
+    precise float s4=s8+subgroupShuffleXor(s8,4);
+    precise float s2=s4+subgroupShuffleXor(s4,2);
+    precise float s1=s2+subgroupShuffleXor(s2,1);
+    return s1;
 }
 
 void main() {
@@ -41,8 +42,8 @@ void main() {
     float h0=readf(hist),h1=readf(hist+1),h2=readf(hist+2);
     for(uint r=0;r<p.rows;r++) {
         float x=readf(p.qkvz+r*p.qkvz_stride+idx);
-        float val=x*f3;
-        val+=h0*f0; val+=h1*f1; val+=h2*f2;
+        precise float val=x*f3;
+        val=fma(h0,f0,val); val=fma(h1,f1,val); val=fma(h2,f2,val);
         h0=h1; h1=h2; h2=x;
         // History after each row, for commit of any accepted prefix.
         uint s=p.saved+r*p.saved_stride+3*idx;
@@ -59,27 +60,32 @@ void main() {
     // for all rows at once: 64 partial sums per row, then one 32-lane
     // group per row reduces them in sum64's order.
     for(uint r=t/64;r<p.rows;r+=4) {
-        // op 33's loop, reading the convolution output back.
+        // op 33's loop, reading the convolution output back. Each lane's two
+        // channels are summed with one fused multiply-add, as the scalar
+        // kernel's inverse_norm does (fma(z,z,x*x)), so both paths round alike.
         uint i=t%64, q=p.conv+r*channels+g*128, k=q+p.kh*128;
-        float qs=0, ks=0;
-        for(uint c=i;c<128;c+=64) {
-            float x=readf(q+c), y=readf(k+c);
-            qs+=x*x; ks+=y*y;
-        }
-        squares[r][0][i]=qs; squares[r][1][i]=ks;
+        float x0=readf(q+i), x1=readf(q+i+64), y0=readf(k+i), y1=readf(k+i+64);
+        precise float x0sq=x0*x0, y0sq=y0*y0;
+        squares[r][0][i]=fma(x1,x1,x0sq); squares[r][1][i]=fma(y1,y1,y0sq);
     }
     barrier();
     uint r=t/32, lane=t%32;
     if(r>=p.rows) return;
     float qs=tree64(r,0,lane), ks=tree64(r,1,lane);
-    float qscale=inversesqrt(qs+uintBitsToFloat(p.eps))*inversesqrt(128.0);
-    float kscale=inversesqrt(ks+uintBitsToFloat(p.eps));
+    precise float qsum=qs+uintBitsToFloat(p.eps), ksum=ks+uintBitsToFloat(p.eps);
+    precise float qscale=inversesqrt(qsum)*inversesqrt(128.0);
+    precise float kscale=inversesqrt(ksum);
     for(uint h=g;h<p.vh;h+=p.kh) if(lane==0) {
         uint row=r*p.vh+h, dst=p.coefficients+4*row;
-        float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
+        precise float a=readf(p.alpha+r*2*p.vh+h)+readf(p.dt_bias+h);
+        // Same FP32 softplus and decay rounding as qwen4_delta_scalar.
+        const float LOG2E=1.4426950408889634, LN2=0.6931471805599453;
+        precise float softplus=fma(log2(1.0+exp(-abs(a))),LN2,max(a,0.0));
         w[dst]=floatBitsToUint(qscale);
         w[dst+1]=floatBitsToUint(kscale);
-        w[dst+2]=floatBitsToUint(exp(readf(p.ssm_a+h)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
+        precise float sa=readf(p.ssm_a+h)*LOG2E;
+        precise float decay_arg=sa*softplus;
+        w[dst+2]=floatBitsToUint(exp2(decay_arg));
         w[dst+3]=floatBitsToUint(sigmoid(readf(p.beta+r*2*p.vh+h)));
     }
 }

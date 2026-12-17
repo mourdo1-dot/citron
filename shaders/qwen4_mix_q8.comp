@@ -39,7 +39,7 @@ void main() {
         [[unroll]] for(uint j=0;j<8;j++)
             sum+=dotPacked4x8EXT(int(w[tile+32*j+plane]),int(codes[8*block+j]));
         float gate=subgroupClusteredAdd(scales[block]*d*float(sum),8);
-        mixed+=uintBitsToFloat(w[normalized+row])*(1.0/(1.0+exp(-gate)));
+        mixed=fma(uintBitsToFloat(w[normalized+row]),1.0/(1.0+exp(-gate)),mixed);
     }
     float mixed_out=mixed*0.25;
     if(block==0) w[p.output_row+token*p.output_stride+channel]=floatBitsToUint(mixed_out);

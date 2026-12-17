@@ -24,10 +24,11 @@ void project(uint fmt,uint gate,uint up,uint row,uint local_row,uint lane,uint m
         uint t=uint(findLSB(mask))/4;
         uint q=p.quantized+10*(64*t+lane);
         float s0=uintBitsToFloat(w[q]), s1=uintBitsToFloat(w[q+320]);
-        vec2 sums=vec2(quant_dot(g0,fmt,q,s0),quant_dot(u0,fmt,q,s0))+
-                  vec2(quant_dot(g1,fmt,q+320,s1),quant_dot(u1,fmt,q+320,s1));
-        sums=subgroupClusteredAdd(sums,32);
-        if(lane==0) activation[32*t+local_row]=(sums.x/(1.0+exp(-sums.x)))*sums.y;
+        precise vec2 sums=vec2(quant_dot(g0,fmt,q,s0),quant_dot(u0,fmt,q,s0))+
+                          vec2(quant_dot(g1,fmt,q+320,s1),quant_dot(u1,fmt,q+320,s1));
+        precise vec2 total=subgroupClusteredAdd(sums,32);
+        precise float act=(total.x/(1.0+exp(-total.x)))*total.y;
+        if(lane==0) activation[32*t+local_row]=act;
         mask &= ~(15u<<(4*t));
     }
 }

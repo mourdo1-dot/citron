@@ -5,8 +5,12 @@ layout(local_size_x=128) in;
 #include "prompt_operands.glsl"
 #include "private_words.glsl"
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
-#define CHANNELS 4
+#ifndef CHANNELS
+#define CHANNELS 8
+#endif
+#ifndef TOKENS
 #define TOKENS 8
+#endif
 
 // Each lane consumes the same pair of columns from a different block.
 void main() {

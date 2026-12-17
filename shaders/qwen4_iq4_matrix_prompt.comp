@@ -20,8 +20,9 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 shared uint activations[8*64*8], weights[8*64*8];
 shared float input_scales[8*64], weight_scales[8*64];
 
-// The RDNA3 wave32 accumulator gives lane n columns n%16 and
-// rows 2*e+n/16 for fragment element e. The pipeline requests wave32.
+// The wave32 accumulator gives lane n column n%16 and row
+// WMMA_ACC_ROW(e,n) for fragment element e (wmma_layout.glsl).
+#include "wmma_layout.glsl"
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
     uint first=gl_WorkGroupID.y*64, row0=gl_WorkGroupID.x*64;
@@ -59,7 +60,7 @@ void main() {
                 [[unroll]] for(uint side=0;side<2;side++) {
                     float sx=input_scales[xr+side*16+lane%16];
                     [[unroll]] for(uint e=0;e<8;e++) {
-                        float sw=weight_scales[wr+2*e+lane/16];
+                        float sw=weight_scales[wr+WMMA_ACC_ROW(e,lane)];
                         float term=sx*sw*float(side==0 ? left[e] : right[e]);
                         if(part==0) pair[side*8+e]=term;
                         else pair[side*8+e]+=term;
@@ -82,7 +83,7 @@ void main() {
                 if((band&16)==0) { sum32[e]=value; continue; }
                 value=sum32[e]+value;
 
-                uint row=row0+(wave/2)*16+2*(e%8)+lane/16;
+                uint row=row0+(wave/2)*16+WMMA_ACC_ROW(e%8,lane);
                 uint token=first+(wave%2)*32+(e/8)*16+lane%16;
                 uint index=token*p.rows+row;
                 if(p.inv!=0) value*=uintBitsToFloat(w[p.inv+token]);

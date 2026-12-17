@@ -1,0 +1,124 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// qwen4_sparse_gated for two consecutive prompt tokens at once (after Avalon's
+// b2c27c67, itself after Strata-rdna3's prompt_attn_wmma_pair_kernel, MIT).
+// Qwen4 has 8 query heads a K/V head and the WMMA tiles 16 rows: the one-token
+// kernel repeats head 7 on rows 8-15. Here token A's heads take rows 0-7 and
+// token B's rows 8-15, over the union of their pool lists
+// (qwen4_sparse_union.comp); each row only scores its own token's cells.
+// Token A's cells come first in the union, in its own order, so its tiles match
+// the one-token kernel's. CITRON_QPAIR=0 restores the one-token kernel.
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint q,k,v,result,list,list_stride,gate,heads,kvheads,first,batch; } p;
+#include "qwen4_kv.glsl"
+#include "wmma_layout.glsl"
+#define MAT(U) coopmat<float16_t,gl_ScopeSubgroup,16,16,U>
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+shared float dots[4][16][16], prob[16][16], corr[16], vmax[16], den[16];
+shared uint codes[4][16][17];
+void main() {
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID,col=lane%16;
+    uint sub=gl_WorkGroupID.y,kv=gl_WorkGroupID.z;
+    uint pair=p.first+sub, ta=2*pair, tb=ta+1;
+    bool has_b=tb<p.batch;
+    if(!has_b) tb=ta;
+    uint list=p.list+sub*p.list_stride+1u, cells=4u*w[list-1u];
+    MAT(gl_MatrixUseA) q[4];
+    uint qtoken=col<8u ? ta : tb;
+    [[unroll]] for(uint k=0;k<4;k++) {
+        [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
+            float x=uintBitsToFloat(w[p.q+((qtoken*p.heads+kv*8+(col&7u))*256)+wave*64+k*16+WMMA_AB_K(i,lane)]);
+            q[k][i]=float16_t(x);
+        }
+    }
+    if(tid<16) { vmax[tid]=-1.0/0.0; den[tid]=0.0; }
+    barrier();
+    ACC acc[4];
+    [[unroll]] for(uint j=0;j<4;j++) acc[j]=ACC(0.0);
+    for(uint start=0;start<cells;start+=16) {
+        uint valid=min(16u,cells-start),cell=min(col,valid-1u);
+        uint entry=w[list+(start+cell)/4], bit=cell%4u;
+        uint mask_a=col<valid ? (entry>>(24u+bit))&1u : 0u;
+        uint mask_b=col<valid ? (entry>>(28u+bit))&1u : 0u;
+        uint at=(((entry&0xffffffu)*4u+bit)*p.kvheads+kv)*Q8_HEAD_WORDS;
+        uint off=at+wave*16;
+        vec2 ks=unpackHalf2x16(private_words[p.k+at+64+wave]);
+        vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
+        // A cell neither token selected (the unused tail of a pool) may hold
+        // an unwritten scale; it must not reach the value product.
+        if((mask_a|mask_b)==0u) vs=vec2(0.0);
+        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
+        ACC s=ACC(0.0);
+        float first_dot[8];
+        [[unroll]] for(uint k=0;k<4;k++) {
+            MAT(gl_MatrixUseB) b;
+            [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
+                uint c=WMMA_AB_K(i,lane);
+                b[i]=float16_t(bitfieldExtract(int(private_words[p.k+off+k*4+c/4]),int(c%4)*8,8));
+            }
+            if(k%2==0) s=ACC(0.0);
+            s=coopMatMulAdd(q[k],b,s);
+            if(k%2==1) {
+                [[unroll]] for(uint e=0;e<8u;e++) {
+                    uint h=WMMA_ACC_ROW(e,lane);
+                    if(k==1) first_dot[e]=s[e]*ks.x;
+                    else dots[wave][h][col]=first_dot[e]+s[e]*ks.y;
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for(uint r=0;r<2;r++) {
+            uint h=tid/16+8u*r;
+            bool mine=(r==0u ? mask_a : mask_b)!=0u;
+            float score=mine ? ((dots[0][h][col]+dots[1][h][col])+(dots[2][h][col]+dots[3][h][col]))*(1.0/16.0) : -1.0/0.0;
+            float peak=max(vmax[h],subgroupClusteredMax(score,16));
+            // A row with no cell of its own yet keeps an empty state.
+            bool empty=isinf(peak) && peak<0.0;
+            float alpha=empty ? 1.0 : exp(vmax[h]-peak),weight=mine ? exp(score-peak) : 0.0;
+            prob[h][col]=weight;
+            float sum=subgroupClusteredAdd(weight,16);
+            if(col==0) { corr[h]=alpha; den[h]=den[h]*alpha+sum; vmax[h]=peak; }
+        }
+        barrier();
+        [[unroll]] for(uint group=0;group<2;group++) {
+            MAT(gl_MatrixUseA) a;
+            float peak_scale=subgroupClusteredMax(vs[group],16);
+            int exponent;
+            frexp(peak_scale,exponent);
+            float up=ldexp(1.0,12-exponent);
+            float down=ldexp(1.0,exponent-12);
+            [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
+                float scale=subgroupBroadcast(vs[group],i);
+                if(WMMA_GFX12!=0u) scale=lane<16 ? scale : subgroupBroadcast(vs[group],i+8);
+                a[i]=float16_t(prob[col][WMMA_AB_K(i,lane)]*(scale*up));
+            }
+            [[unroll]] for(uint j=0;j<2;j++) {
+                MAT(gl_MatrixUseB) b;
+                [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++)
+                    b[i]=float16_t(bitfieldExtract(int(codes[wave][WMMA_AB_K(i,lane)][group*8+j*4+col/4]),int(col%4)*8,8));
+                uint tile=group*2+j;
+                ACC prod=ACC(0.0);
+                prod=coopMatMulAdd(a,b,prod);
+                [[unroll]] for(uint e=0;e<8u;e++) acc[tile][e]=acc[tile][e]*corr[WMMA_ACC_ROW(e,lane)]+prod[e]*down;
+            }
+        }
+        subgroupBarrier();
+    }
+    barrier();
+    [[unroll]] for(uint j=0;j<4;j++) [[unroll]] for(uint e=0;e<8u;e++) {
+        uint h=WMMA_ACC_ROW(e,lane);
+        if(h>=8u && !has_b) continue;
+        uint token=h<8u ? ta : tb, head=kv*8+(h&7u), c=wave*64+j*16+col;
+        float gate=uintBitsToFloat(w[p.gate+((token*p.heads+head)*2+1)*256+c]);
+        float v=(acc[j][e]/den[h])*(1.0/(1.0+exp(-gate)));
+        w[p.result+(token*p.heads+head)*256+c]=floatBitsToUint(v);
+    }
+}

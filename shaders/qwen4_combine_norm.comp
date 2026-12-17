@@ -21,11 +21,11 @@ void main() {
         uint i=lane+j*64;
         float y=uintBitsToFloat(w[p.x+first+i]);
         if(combine) {
-            y+=gate*uintBitsToFloat(w[p.branch+token*2048+i]);
+            y=fma(gate,uintBitsToFloat(w[p.branch+token*2048+i]),y);
             w[p.result+first+i]=floatBitsToUint(y);
         }
         residual[j]=y;
-        ss+=y*y;
+        ss=fma(y,y,ss);
     }
     float inv=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
     [[unroll]] for(uint j=0;j<32;j++) {

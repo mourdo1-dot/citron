@@ -190,16 +190,29 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
 
 float finish_quant_dot(QuantBlock block,uint fmt,float scale,ivec2 sums,ivec2 xsums,int activation_sum) {
     int total=sums.x+sums.y;
-    if(fmt==G_Q8 || fmt==G_IQ4XS) return scale*block.d*float(total);
-    if(fmt==G_Q4 || fmt==G_Q5) return scale*dot(block.factors,vec2(total,activation_sum));
-    if(fmt==G_IQ3S) return block.d*scale*block.factors.x*float(total);
-    if(fmt==G_IQ3XXS) return block.d*scale*block.factors.x*0.5*float(total);
-    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
-        return block.d*scale*0.25*dot(vec2(sums),block.factors);
-    if(fmt==G_Q2)
-        return scale*(dot(vec2(block.factors.x,block.mins.x),vec2(sums.x,xsums.x))+
-                      dot(vec2(block.factors.y,block.mins.y),vec2(sums.y,xsums.y)));
-    return scale*dot(block.factors,vec2(sums));
+    precise float res;
+    if(fmt==G_Q8 || fmt==G_IQ4XS) { res=(scale*block.d)*float(total); return res; }
+    if(fmt==G_Q4 || fmt==G_Q5) {
+        precise float d=fma(block.factors.y,float(activation_sum),block.factors.x*float(total));
+        res=scale*d;
+        return res;
+    }
+    if(fmt==G_IQ3S) { res=((block.d*scale)*block.factors.x)*float(total); return res; }
+    if(fmt==G_IQ3XXS) { res=(((block.d*scale)*block.factors.x)*0.5)*float(total); return res; }
+    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S) {
+        precise float d=fma(float(sums.y),block.factors.y,float(sums.x)*block.factors.x);
+        res=((block.d*scale)*0.25)*d;
+        return res;
+    }
+    if(fmt==G_Q2) {
+        precise float d0=fma(block.mins.x,float(xsums.x),block.factors.x*float(sums.x));
+        precise float d1=fma(block.mins.y,float(xsums.y),block.factors.y*float(sums.y));
+        res=scale*(d0+d1);
+        return res;
+    }
+    precise float d=fma(block.factors.y,float(sums.y),block.factors.x*float(sums.x));
+    res=scale*d;
+    return res;
 }
 
 float quant_dot(QuantBlock block,uint fmt,uint q,float scale) {

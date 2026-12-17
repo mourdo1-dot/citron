@@ -23,13 +23,14 @@ void main() {
     uint base=p.core+token*p.core_stride+head*128;
     // op 0, written exactly as norm() in decode.comp (dim is 128).
     float ss=0;
-    for(uint t=lane;t<p.dim;t+=64) { float x=uintBitsToFloat(w[base+t]); ss += x*x; }
-    float inv=inversesqrt(sum64(ss)/float(p.dim)+uintBitsToFloat(p.eps));
+    for(uint t=lane;t<p.dim;t+=64) { float x=uintBitsToFloat(w[base+t]); ss = fma(x, x, ss); }
+    precise float inv=inversesqrt(sum64(ss)/float(p.dim)+uintBitsToFloat(p.eps));
     float x0=uintBitsToFloat(w[base+lane]), x1=uintBitsToFloat(w[base+lane+64]);
     float values[2]=float[2](x0,x1);
     [[unroll]] for(uint k=0;k<2;k++) {
         uint c=lane+64*k, i=head*128+c;
-        float normalized=values[k]*inv*uintBitsToFloat(w[p.weight+c]);
+        precise float scaled=values[k]*inv;
+        precise float normalized=scaled*uintBitsToFloat(w[p.weight+c]);
         // op 24
         float v=sigmoid(uintBitsToFloat(w[p.gate+token*p.gate_stride+i]))*normalized;
         w[p.gated+token*p.gated_stride+i]=floatBitsToUint(v);

@@ -28,7 +28,7 @@ void main() {
     first=p.first_slot;
     limit=first+p.slot_count;
 #endif
-    float routed=first==0 ? 0 : uintBitsToFloat(w[p.dest+4*t*p.emb+row]);
+    precise float routed=first==0 ? 0 : uintBitsToFloat(w[p.dest+4*t*p.emb+row]);
 #ifndef EXPERT_GROUP
     // Resolve the entire router row before streaming any compact weights.
     uint offsets[8];
@@ -43,8 +43,9 @@ void main() {
         uint weight=offsets[slot];
 #endif
         uint q=p.mid+((9*t+slot)*16+block)*10;
-        float v=block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
-        routed+=subgroupClusteredAdd(v,16)*uintBitsToFloat(w[p.routing+8*t+slot]);
+        precise float v=block_dot(weight,routed_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
+        precise float rsum=subgroupClusteredAdd(v,16);
+        routed=fma(rsum,uintBitsToFloat(w[p.routing+8*t+slot]),routed);
     }
 #ifdef EXPERT_GROUP
     if(limit<8) {
@@ -53,12 +54,13 @@ void main() {
     }
 #endif
     uint q=p.mid+((9*t+8)*16+block)*10;
-    float v=block_dot(p.shared_down,shared_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
-    v=subgroupClusteredAdd(v,16);
+    precise float v=block_dot(p.shared_down,shared_format,row,block*32,index%32,index/32,q,uintBitsToFloat(w[q]));
+    precise float ssum=subgroupClusteredAdd(v,16);
     if(block<4) {
         float gate=1.0/(1.0+exp(-uintBitsToFloat(w[p.shared_logit+257*t])));
         float mix=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+t*p.inject_stride+block])/4.0)));
         uint at=(4*t+block)*p.emb+row;
-        w[p.dest+at]=floatBitsToUint(uintBitsToFloat(w[p.residual+at])+mix*(routed+gate*v));
+        precise float branch=fma(gate,ssum,routed);
+        w[p.dest+at]=floatBitsToUint(fma(mix,branch,uintBitsToFloat(w[p.residual+at])));
     }
 }

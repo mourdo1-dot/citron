@@ -18,12 +18,12 @@ void main() {
     uint end=start+3-first%4;
     if(end>=p.count) return;
     uint pos=w[p.position+end];
-    float ss=0;
+    precise float ss=0;
     for(uint i=lane;i<128;i+=64){
         float a=end>=3 ? readf(p.input_key+(end-3)*128+i) : readf(p.state+i);
         float b=end>=2 ? readf(p.input_key+(end-2)*128+i) : readf(p.state+128+i);
         float c=end>=1 ? readf(p.input_key+(end-1)*128+i) : readf(p.state+256+i);
-        float v=0.25*(a+b+c+readf(p.input_key+end*128+i));
+        precise float v=0.25*(a+b+c+readf(p.input_key+end*128+i));
         pooled_dims[i]=v; ss+=v*v;
     }
     uint at=p.first_rope+end*6;

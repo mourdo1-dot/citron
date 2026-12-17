@@ -1,5 +1,5 @@
 float project_row(uint gate,uint up,uint row,uint lane,bool shared_expert) {
-    vec2 sum=vec2(0);
+    precise vec2 sum=vec2(0);
     for(uint block=lane;block<64;block+=32) {
         uint index=row*64+block, q=p.quantized+10*(gl_WorkGroupID.y*64+block);
         float scale=uintBitsToFloat(w[q]);
@@ -11,6 +11,7 @@ float project_row(uint gate,uint up,uint row,uint lane,bool shared_expert) {
             sum.y+=block_dot(up,routed_format,row,32*block,index%32,index/32,q,scale);
         }
     }
-    sum=subgroupClusteredAdd(sum,32);
-    return (sum.x/(1.0+exp(-sum.x)))*sum.y;
+    precise vec2 total=subgroupClusteredAdd(sum,32);
+    precise float outv=(total.x/(1.0+exp(-total.x)))*total.y;
+    return outv;
 }
