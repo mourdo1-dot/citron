@@ -100,6 +100,21 @@ shader build's server cache may need to be rebuilt from the chat history.
 The experimental incremental KV save is not included: it cut write volume
 but was slower than stock on the measured follow-up.
 
+## Opt-in exact-copy edits
+
+Set CITRON_STOCK_COPY=1 to let greedy DFlash2 skip drafter work on strongly
+matching copied text after four full eight-row rounds. It keeps the stock
+eight-row verifier, checks every proposed token and leaves the end of the
+source to the normal decoder. It stays off for sampled decoding and for
+image-token histories. This is separate from the experimental sixteen-row
+verifier, which changed a reply ending and is not included.
+
+On the RX 9060 XT / IQ3_XXS, two stock and two shortcut runs produced
+identical full replies across four fixtures, including closing prose.
+YAML rose from 289.1 to 294.9 tok/s (+2.0%), and an edit with a closing
+summary from 263.7 to 267.5 tok/s (+1.4%). The Python rewrite and
+ordinary text did not trigger the shortcut.
+
 ## Local setup
 
 See the project README for Windows build prerequisites and its pinned Git

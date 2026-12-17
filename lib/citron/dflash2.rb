@@ -236,9 +236,67 @@ module Citron
       def key_at(i) = (@tokens[i - 2] << 36) | (@tokens[i - 1] << 18) | @tokens[i]
     end
 
+    # Strong exact matches in the original prompt only. This class never
+    # supplies a tail, a control marker, or tokens from the current reply.
+    class StockCopyLookup
+      attr_reader :rounds, :proposed, :accepted
+
+      def initialize(ids, &stop)
+        @source_size, @stop = ids.size, stop
+        @tokens, @index, @barriers = [], {}, {}
+        @rounds = @proposed = @accepted = 0
+        ids.each { |id| push(id) }
+      end
+
+      def push(id)
+        @tokens << id
+        n = @tokens.size
+        return if n < 3
+        positions = (@index[key(n)] ||= [])
+        positions << n
+        positions.shift if positions.size > 4
+      end
+
+      def stock_draft
+        n = @tokens.size
+        return if n < 3
+        best, shared = nil, 0
+        @index[key(n)]&.reverse_each do |start|
+          next if start == n
+          length = 0
+          length += 1 while length < 24 && length < start && @tokens[start-1-length] == @tokens[n-1-length]
+          best, shared = start, length if length >= 3 && length > shared
+        end
+        return unless shared >= 18 && best+103 <= @source_size
+        tail = @tokens[best,103]
+        return if tail.any? { |id| @barriers.fetch(id) { @barriers[id] = @stop.call(id) } }
+        tail.first(7)
+      end
+
+      def observe_lookup(proposed, accepted)
+        @rounds += 1
+        @proposed += proposed
+        @accepted += accepted
+      end
+
+      private
+
+      def key(n) = (@tokens[n-3] << 36) ^ (@tokens[n-2] << 18) ^ @tokens[n-1]
+    end
+
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, history: nil, rate_switch: nil)
       rounds = emitted = proposed = accepted = 0
-      lookup = Lookup.new(history) if history && ENV['CITRON_LOOKUP'] == 'on'
+      stock_copy = ENV['CITRON_STOCK_COPY'] == '1' && sampling.greedy_throughout? && width == 8 &&
+                   history && history.none?(&:negative?)
+      if stock_copy
+        lookup = StockCopyLookup.new(history.last(65_536)) do |id|
+          piece = Vocab.piece(vocab,id)
+          Vocab.eog?(vocab,id) || piece.include?("\x60\x60\x60") || piece.match?(/<(?:\||\/?think>|\/?tool_call>)/n)
+        end
+      elsif history && ENV['CITRON_LOOKUP'] == 'on'
+        lookup = Lookup.new(history)
+      end
+      stock_shortcuts = stock_streak = stock_burst = 0
       elapsed = Hash.new(0.0)
       # Decode speed by part of the reply (first 500 tokens, up to 2,000, the rest), so a slow start shows in the log.
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -262,7 +320,32 @@ module Citron
         lookup&.push(anchor)
         pos = v.position
         plain = switch&.plain?
-        if !plain && pos+width<=capacity && (run = lookup&.draft(width-1))
+        if stock_copy && lookup && !plain && sampling.greedy_throughout? && width==8 &&
+            pos+8<=capacity && limit-emitted>=16 && stock_streak>=4 && stock_burst<3 &&
+            (copy=lookup.stock_draft)
+          started_copy=Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          handle.flush_injection
+          rows=v.verify([anchor]+copy,minimum_keep:0)
+          if copy.each_with_index.all? { |id,i| DFlash2.confidently_argmax?(rows[i],id,2.5) }
+            batch=copy.map { |id| [id,{id=>1.0}] }
+            good,next_id,sampling=DFlash2.accept(batch,rows,sampling,rng)
+            v.commit(1+good,defer:true)
+            handle.inject(pos,1+good,defer:true)
+            seconds=Process.clock_gettime(Process::CLOCK_MONOTONIC)-started_copy
+            elapsed[:lookup]+=seconds
+            lookup.observe_lookup(copy.size,good)
+            switch&.observe_round(1+good,seconds)
+            stock_burst+=1
+            stock_shortcuts+=1
+            copy.first(good).each { |id| lookup.push(id); live=emit.call(id); break unless live }
+            anchor=next_id
+            live=emit.call(anchor) if live
+            next
+          end
+          v.commit(0,defer:true)
+          stock_streak=stock_burst=0
+        end
+        if !stock_copy && !plain && pos+width<=capacity && (run = lookup&.draft(width-1))
           t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           handle.flush_injection
           proposals = run.map { |id| [id, {id => 1.0}] }
@@ -317,8 +400,12 @@ module Citron
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         round_seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-(round_start || t0)
         adaptive.observe(good,round_seconds) if adaptive
+        if stock_copy
+          stock_streak = (proposals.size==7 && good==7) ? stock_streak+1 : 0
+          stock_burst = 0
+        end
         switch&.observe_round(1+good,round_seconds)
-        lookup&.observe_drafter(good)
+        lookup&.observe_drafter(good) unless stock_copy
         rounds += 1
         accepted += good
         proposed += proposals.size
@@ -340,10 +427,31 @@ module Citron
         plain = elapsed[:plain_tokens].positive? ? format('; plain step %.2f ms', 1000*elapsed[:plain]/elapsed[:plain_tokens]) : ''
         warn '[citron] rounds by width: ' + widths.sort.map { |w,(n,sec,good)| format('%d:%dx %.2fms acc %.2f', w, n, 1000*sec/n, good.fdiv(n)) }.join(', ') + plain
       end
+      warn "[citron] stock8-copy: #{stock_shortcuts} rounds" if stock_copy
       if lookup&.rounds.to_i.positive?
         elapsed[:lookup_rounds], elapsed[:lookup_proposed], elapsed[:lookup_accepted] = lookup.rounds, lookup.proposed, lookup.accepted
       end
       [rounds,emitted,proposed,accepted,elapsed]
+    end
+
+    # Fall back to the ordinary drafter if a copied token is not a clear
+    # target winner, or if any candidate score is invalid.
+    def self.confidently_argmax?(row,id,margin)
+      values=row.unpack('L<e'*(row.bytesize/8))
+      top=-Float::INFINITY
+      runner=top
+      best=nil
+      values.each_slice(2) do |token,logit|
+        return false if logit.nan? || logit == Float::INFINITY
+        if logit>top
+          runner=top
+          top=logit
+          best=token
+        elsif logit>runner
+          runner=logit
+        end
+      end
+      best==id && top.finite? && top-runner>=margin
     end
 
     def self.debug_top(row)
