@@ -242,7 +242,10 @@ module Citron
         return false if tensors.empty?
         @page, @profile = page, profile
         dynamic = ENV['CITRON_EXPERT_FOLLOWING'] != 'off' || ENV['CITRON_RESIDENT_GROWTH'] != 'off'
-        deficit += ExpertFollowing::EXCHANGE_BYTES * trunk.size if dynamic
+        if dynamic
+          shared = ENV['CITRON_EXCHANGE_MIB'] unless ENV['CITRON_EXCHANGE_GROUP']=='guarded'
+          deficit += %w[8 16 32].include?(shared) ? (shared.to_i << 20) : ExpertFollowing::EXCHANGE_BYTES * trunk.size
+        end
         # The attention cache past the first RESIDENT_CONTEXT tokens goes first: no conversation reads it until it
         # grows that long, and ContextResidency brings it to the card 16K tokens at a time when one does.
         kv_gained = 0

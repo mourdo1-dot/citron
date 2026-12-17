@@ -32,6 +32,7 @@ struct Compute {
        so that pages can trade places (citron_exchange_ranges). */
     uint8_t *page_host; uint64_t *page_memory_offset; uint64_t page_size, page_count;
     VkBuffer exchange_buffer; VkDeviceMemory exchange_memory;
+    Compute *exchange_root; uint32_t exchange_bytes;
     uint64_t *split_ranges, host_bytes; /* byte ranges asked to live in system RAM; bytes that did */
     uint32_t split_count;
     VkBuffer kv_buffer;
@@ -277,6 +278,12 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     c->bytes = bytes;
     c->workspace_bytes = workspace_bytes;
     c->host_table_bytes = host_table_bytes;
+    const char *exchange = getenv("CITRON_EXCHANGE_MIB");
+    unsigned shared = exchange && !strcmp(exchange,"8") ? 8 :
+                      exchange && !strcmp(exchange,"16") ? 16 :
+                      exchange && !strcmp(exchange,"32") ? 32 : 0;
+    c->exchange_root = shared && parent ? parent->exchange_root : c;
+    c->exchange_bytes = (shared ? shared : 4u) << 20;
     if (parent) {
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
@@ -665,13 +672,12 @@ uint64_t citron_host_bytes(Compute *c) { return c->local_in_host ? c->bytes : c-
    (whole pages), the contents of a and b are swapped through a small VRAM buffer, then so is the memory behind
    them, so each range keeps its own contents and only where it lives changes. The GPU must be idle. A range
    that moves from system RAM to VRAM is read faster afterwards; no result changes. */
-#define EXCHANGE_BYTES (4u << 20)
-
 int citron_exchange_ready(Compute *c) {
-    if (c->exchange_buffer) return VK_SUCCESS;
     if (!c->page_host || !c->local_buffer) return VK_ERROR_FEATURE_NOT_PRESENT;
+    c = c->exchange_root;
+    if (c->exchange_buffer) return VK_SUCCESS;
     VkResult rc;
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = EXCHANGE_BYTES,
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->exchange_bytes,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->exchange_buffer));
     VkMemoryRequirements req;
@@ -684,13 +690,73 @@ int citron_exchange_ready(Compute *c) {
     return VK_SUCCESS;
 fail:
     if (c->exchange_buffer) vkDestroyBuffer(c->device, c->exchange_buffer, NULL);
+    if (c->exchange_memory) vkFreeMemory(c->device, c->exchange_memory, NULL);
     c->exchange_buffer = VK_NULL_HANDLE;
+    c->exchange_memory = VK_NULL_HANDLE;
     return rc;
+}
+
+typedef struct { uint64_t start, end; } ExchangeSpan;
+
+static int exchange_span_compare(const void *pa, const void *pb) {
+    const ExchangeSpan *a = pa, *b = pb;
+    return (a->start > b->start) - (a->start < b->start);
+}
+
+/* Never reorder exchanges that touch the same virtual range. */
+static int exchange_ranges_disjoint(const uint64_t *triples, uint32_t count) {
+    if (count < 2) return 1;
+    ExchangeSpan *spans = calloc((size_t)count * 2, sizeof(*spans));
+    if (!spans) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
+        spans[2*i] = (ExchangeSpan){a, a+n};
+        spans[2*i+1] = (ExchangeSpan){b, b+n};
+    }
+    qsort(spans, (size_t)count * 2, sizeof(*spans), exchange_span_compare);
+    int ok = 1;
+    for (size_t i = 1; i < (size_t)count * 2; ++i) {
+        if (spans[i-1].end > spans[i].start) { ok = 0; break; }
+    }
+    free(spans);
+    return ok;
+}
+
+static void record_grouped_exchange(VkCommandBuffer cmd, VkBuffer local, VkBuffer scratch,
+                                    uint64_t capacity, const uint64_t *triples, uint32_t count) {
+    enum { MAX_COPIES = 128 };
+    VkBufferCopy out[MAX_COPIES], across[MAX_COPIES], back[MAX_COPIES];
+    uint32_t next = 0;
+    uint64_t done = 0;
+    const VkAccessFlags both = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    while (next < count) {
+        uint64_t used = 0;
+        uint32_t k = 0;
+        while (next < count && k < MAX_COPIES && used < capacity) {
+            uint64_t a = triples[3*next] + done, b = triples[3*next+1] + done;
+            uint64_t left = triples[3*next+2] - done;
+            uint64_t n = left < capacity-used ? left : capacity-used;
+            out[k] = (VkBufferCopy){a,used,n};
+            across[k] = (VkBufferCopy){b,a,n};
+            back[k] = (VkBufferCopy){used,b,n};
+            ++k;
+            used += n;
+            if (n == left) { ++next; done = 0; } else done += n;
+        }
+        vkCmdCopyBuffer(cmd, local, scratch, k, out);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, both, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
+        vkCmdCopyBuffer(cmd, local, local, k, across);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, both, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
+        vkCmdCopyBuffer(cmd, scratch, local, k, back);
+        memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, both, VK_PIPELINE_STAGE_TRANSFER_BIT, both);
+    }
 }
 
 int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count) {
     VkResult rc = citron_exchange_ready(c);
     if (rc != VK_SUCCESS) return rc;
+    Compute *scratch = c->exchange_root;
+    uint64_t exchange_bytes = scratch->exchange_bytes;
     uint64_t page = c->page_size;
     for (uint32_t i = 0; i < count; ++i) {
         uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
@@ -703,18 +769,26 @@ int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count) 
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &tmp));
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(tmp, &begin));
-    for (uint32_t i = 0; i < count; ++i) {
+    const char *grouped = getenv("CITRON_EXCHANGE_GROUP");
+    uint64_t exchange_total = 0;
+    for (uint32_t i = 0; i < count; ++i) exchange_total += triples[3*i+2];
+    int batch = grouped && (!strcmp(grouped,"1") ||
+                           ((!strcmp(grouped,"large") || !strcmp(grouped,"guarded")) && exchange_total >= (48u << 20)));
+    uint64_t sequential_bytes = grouped && !strcmp(grouped,"guarded") ? (4u << 20) : exchange_bytes;
+    if (batch && exchange_ranges_disjoint(triples,count)) {
+        record_grouped_exchange(tmp,c->local_buffer,scratch->exchange_buffer,exchange_bytes,triples,count);
+    } else for (uint32_t i = 0; i < count; ++i) {
         uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
-        for (uint64_t done = 0; done < n; done += EXCHANGE_BYTES) {
-            uint64_t len = n - done < EXCHANGE_BYTES ? n - done : EXCHANGE_BYTES;
+        for (uint64_t done = 0; done < n; done += sequential_bytes) {
+            uint64_t len = n - done < sequential_bytes ? n - done : sequential_bytes;
             VkBufferCopy to_scratch = {a + done, 0, len}, b_to_a = {b + done, a + done, len}, scratch_to_b = {0, b + done, len};
-            vkCmdCopyBuffer(tmp, c->local_buffer, c->exchange_buffer, 1, &to_scratch);
+            vkCmdCopyBuffer(tmp, c->local_buffer, scratch->exchange_buffer, 1, &to_scratch);
             memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             vkCmdCopyBuffer(tmp, c->local_buffer, c->local_buffer, 1, &b_to_a);
             memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdCopyBuffer(tmp, c->exchange_buffer, c->local_buffer, 1, &scratch_to_b);
+            vkCmdCopyBuffer(tmp, scratch->exchange_buffer, c->local_buffer, 1, &scratch_to_b);
             memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         }
