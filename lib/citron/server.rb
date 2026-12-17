@@ -47,6 +47,28 @@ Citron::GGUF.prepend(Citron::BufferedGgufHeader) unless ENV['CITRON_BUFFERED_GGU
 
 
 module Citron
+  # The draft file includes shared/output data and host tables, so its file
+  # size overstates what the draft needs on the card. Use its planned GPU
+  # arena plus an allowance while leaving the driver and placement caps alone.
+  module ServerDraftArenaReservation
+    def open(*args, extra_vram_bytes: 0, **options, &work)
+      if Gem.win_platform? && extra_vram_bytes.positive? &&
+         ENV['CITRON_STAGING'] != 'vram' && ENV['CITRON_DRAFT_PLAN_FILE'] != '1'
+        arena = Graph.extra_vram['DFlash2 drafter'].to_i
+        if arena.positive?
+          reserve = [extra_vram_bytes, arena + 96 * 1024**2].min
+          warn format('[citron] DFlash2 VRAM plan: %.0f MiB arena + allowance, %.0f MiB reserved',
+                      arena / 1048576.0, reserve / 1048576.0)
+          extra_vram_bytes = reserve
+        end
+      end
+      super(*args,extra_vram_bytes:extra_vram_bytes,**options,&work)
+    end
+  end
+  Qwen4Verifier.singleton_class.prepend(ServerDraftArenaReservation)
+end
+
+module Citron
   class Server
     # Prepare the exact graph the first request would use. No dummy prompt,
     # generation, cache eviction or change to the session file fingerprint.
