@@ -737,11 +737,23 @@ int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count) 
             uint8_t h = c->page_host[pa+k]; uint64_t o = c->page_memory_offset[pa+k];
             c->page_host[pa+k] = c->page_host[pb+k]; c->page_memory_offset[pa+k] = c->page_memory_offset[pb+k];
             c->page_host[pb+k] = h; c->page_memory_offset[pb+k] = o;
-            uint64_t sides[2] = {pa+k, pb+k};
-            for (int s = 0; s < 2; ++s) {
-                uint64_t q = sides[s];
-                binds[m++] = (VkSparseMemoryBind){.resourceOffset = q * page, .size = page,
-                    .memory = c->page_host[q] ? c->host_memory : c->local_memory, .memoryOffset = c->page_memory_offset[q]};
+        }
+        /* The two destination spans are distinct. Within each one coalesce
+           adjacent pages only if their backing allocation and offsets agree. */
+        const uint64_t first_page[2] = {pa, pb};
+        for (int side = 0; side < 2; ++side) {
+            uint32_t first_bind = m;
+            for (uint64_t k = 0; k < pages; ++k) {
+                uint64_t q = first_page[side] + k;
+                VkDeviceMemory memory = c->page_host[q] ? c->host_memory : c->local_memory;
+                VkDeviceSize offset = c->page_memory_offset[q];
+                if (m > first_bind && binds[m-1].memory == memory &&
+                    binds[m-1].memoryOffset + binds[m-1].size == offset) {
+                    binds[m-1].size += page;
+                } else {
+                    binds[m++] = (VkSparseMemoryBind){.resourceOffset = q * page, .size = page,
+                        .memory = memory, .memoryOffset = offset};
+                }
             }
         }
     }

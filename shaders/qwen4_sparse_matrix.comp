@@ -56,9 +56,12 @@ void main() {
         float first_dot[8];
         [[unroll]] for(uint k=0;k<4;k++) {
             MAT(gl_MatrixUseB) b;
-            [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
-                uint c=WMMA_AB_K(i,lane);
-                b[i]=float16_t(bitfieldExtract(int(KV_READ[p.k+off+k*4+c/4]),int(c%4)*8,8));
+            // One packed load per four fragment bytes, with the original fragment order.
+            uint half_words=WMMA_GFX12!=0u ? 2u*(lane>>4) : 0u;
+            [[unroll]] for(uint j=0;j<WMMA_AB_LEN/4u;j++) {
+                int word=int(KV_READ[p.k+off+k*4+half_words+j]);
+                [[unroll]] for(uint i=0;i<4;i++)
+                    b[4*j+i]=float16_t(bitfieldExtract(word,int(i)*8,8));
             }
             // Scales vary by cache row and by 32-channel block.
             if(k%2==0) s=ACC(0.0);
