@@ -293,7 +293,10 @@ module Citron
       if @batch >= 32
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
         shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
-        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
+        blocks = @batch > 1024 ? (0...@batch).step(1024).map { |first| [0,first,1024] } : [[]]
+        blocks.each do |block|
+          @prompt_dispatches << [prompt_kernel(shader),(params+block).pack('L*').ljust(64,"\0"),groups/2,1]
+        end
         return
       end
       update = args.dup

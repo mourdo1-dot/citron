@@ -29,7 +29,14 @@ shared uint a_tile[TILE*36], b_tile[TILE*36];
 void main() {
     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
-    uint row=(linear/gl_NumWorkGroups.y)*TILE,token=(linear%gl_NumWorkGroups.y)*TILE;
+#if defined(FUSE_HC) || defined(SMALL_TILE)
+    uint row=(linear%gl_NumWorkGroups.x)*TILE,token=(linear/gl_NumWorkGroups.x)*TILE;
+#else
+    const uint SPAN=2048/TILE;
+    uint per=gl_NumWorkGroups.x*SPAN,first=(linear/per)*SPAN,within=linear%per;
+    uint span=min(SPAN,gl_NumWorkGroups.y-first);
+    uint row=(within/span)*TILE,token=(first+within%span)*TILE;
+#endif
 #ifdef FUSE_HC
     uint channel=row/4;
 #endif

@@ -3,7 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved; } p;
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved,first,count; } p;
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); }
 
@@ -20,9 +20,10 @@ void main() {
     uint head=row/128, state=p.state+row*128+lane;
     precise vec4 s0=load4(state), s1=load4(state+64);
     uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
+    uint end=p.count==0 ? valid : min(valid,p.first+p.count);
     // Keep two tokens of keys, queries and coefficients live per lane.
     const uint CHUNK=2;
-    for(uint group=0;group<valid;group+=CHUNK) {
+    for(uint group=p.first;group<end;group+=CHUNK) {
         vec4 keys0[CHUNK], keys1[CHUNK], queries0[CHUNK], queries1[CHUNK], coeff[CHUNK];
         float values[CHUNK];
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
@@ -35,7 +36,7 @@ void main() {
             values[i]=readf(base+256*p.kh+row);
         }
         [[unroll]] for(uint i=0;i<CHUNK;i++) {
-            if(group+i>=valid) break;
+            if(group+i>=end) break;
             vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
             precise vec4 d0=s0*c.z, d1=s1*c.z;
             precise vec4 d0k=d0*k0, d1k=d1*k1;
