@@ -1,131 +1,73 @@
-**Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
+# Citron for Windows + RDNA4
 
-# Citron
+A tuned branch of [kazuho/citron](https://github.com/kazuho/citron) for **Windows 11 and a 16 GiB Radeon RX 9060 XT**. The intended workload is a single local coding agent with a long chat. It uses Vulkan, not HIP, and keeps the original model and quantization. It is not a new inference engine or a hardware support guarantee.
 
-Citron is a Ruby inference engine designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
+**Test setup:** Radeon RX 9060 XT 16 GiB, Ryzen 7 5800X3D, 32 GB DDR4, NVMe SSD, Qwen4-35B-A3B GSQ-RCO IQ3_XXS with its companion Q8_0 lookup shard, and the Q8_0 DFlash2 drafter. Unless noted, runs used a 262,144-token context and a 4,096-token prefill batch. The window is shared by the prompt and the reply.
 
-At commit `595609a`, Citron achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
+## What to expect
 
-| Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| English | 4,568.3 | 178.02 | 4,565.9 | 232.34 |
-| Python | 4,571.2 | 170.48 | 4,567.3 | 304.16 |
+These are measured local API runs, not live OpenCode numbers or guarantees for other machines. Prefill counts only **new** tokens; cached tokens are listed separately. Counting output is an easy case for the drafter, not a coding-generation estimate.
 
-[Benchmark details, near-full-window results, comparisons with llama.cpp and Strata, and reproduction commands](benchmark.md)
+| Workload | Result on the test PC |
+| --- | ---: |
+| Cold launch with real SSD reads | **19.8 s**, vs 20.3–21.0 s before file-order loading |
+| Fresh prompt, 37,154 input tokens | **~2,089 tok/s** |
+| ~34K cached + 11,494 new tokens | **~1,829 tok/s**; ~6.3 s to first token |
+| ~167K cached + 11,495 new tokens | **~1,517 tok/s**; ~7.6 s to first token |
+| Fixed 256-token synthetic generation | **176 → 188 tok/s** in the draft VRAM reservation A/B |
+| Switch from a long chat to a ~40K prompt | **113–131 ms less wait** in two tested cases |
+| New chat with an identical checkpointed system/tool prefix | **10.00 s → 0.43 s** in that specific replay |
 
-## RDNA4 (RX 9070 XT) support
+These rows come from different test cases and A/B changes. Do not add them up or interpret them as a full upstream-versus-fork speed comparison. The retained changes matched tested outputs, restored a 166,942-token cached fixture, and passed local vision and tool-call smoke checks. They do not establish parity for every prompt, driver or model.
 
-This fork also runs on RDNA4. RDNA4 lays out cooperative-matrix fragments differently from RDNA3: an A or B fragment holds 8 k values per lane instead of 16 repeated ones, and accumulator element `e` of lane `n` holds row `e+8*(n/16)` instead of `2*e+n/16`. Kernels that fill or read fragments by element therefore produce wrong results on RDNA4 if they assume the RDNA3 layout, without any error. [`shaders/wmma_layout.glsl`](shaders/wmma_layout.glsl) describes both layouts. Specialization constant 7 selects one when each pipeline is built, so the RDNA3 code is unchanged. [`diagnostics/coopmat-layout`](diagnostics/coopmat-layout) measures the layout on the installed GPU.
+### Why 256K is the everyday profile
 
-Citron picks the layout from the device name. Set `CITRON_WMMA=gfx11` or `CITRON_WMMA=gfx12` to override it.
+On the same ~34K-cached follow-up, raising the cap from 256K to 512K moved **531 more experts into RAM**, lowered prefill by about **5.5%**, and added about **0.36 s** before the first token. Above 256K the current allocator moves some attention caches to RAM and reserves a full-size GPU staging buffer for prefill. The 512K experiment was not adopted. Use a larger window only if the task needs the capacity, and remeasure on your own hardware.
 
-Measured on one RX 9070 XT 16 GB (RADV, Mesa 26.2.4), IQ3_XXS, no drafter, greedy:
+## What this branch changes
 
-| Test | Result |
-| --- | --- |
-| 21,098-token report, three factual questions | correct with the RDNA4 layout; with the RDNA3 layout the model reads the prompt as noise |
-| Prefill, 21,098 tokens | 3,717 tok/s (RDNA3 layout on the same card: 3,832, wrong output) |
-| Decode | 166–171 tok/s |
-| Peak VRAM, `--context-size 65536` | 15.5 GB of 16.3, no spill to system memory after load |
-| Peak VRAM, `--context-size 98304` | 15.9 GB, no spill after load |
-| `--context-size 131072` | does not fit: spills to system memory and decode drops to 46 tok/s |
+- **Windows latency:** read model weights in file order, buffer GGUF headers, memoize exact token fragments, and optionally preload the server.
+- **VRAM residency:** size the draft reserve from the DFlash2 GPU arena, coalesce compatible sparse page bindings, and avoid giving back KV pages that the same request will need later.
+- **Long coding sessions:** reuse an exact checkpointed system/tool prefix across keyed chats without borrowing their user turns or image entries. Tune how DFlash2 reacts to brief residency stalls and reasoning/tool transitions.
+- **Stability:** release sparse exchange resources before destroying their Vulkan device; fetch the sparse attention scale from an active subgroup lane.
 
-While loading, the driver briefly places about 3 GB in system memory for the upload staging buffer; it is released before the first token. With `--listen` this happens on the first request, when the graph is built.
+This work builds on the original engine, [the community RDNA4 work](https://github.com/gdexkarma/citron/tree/community), and the upstream changes integrated through [`4c3325f`](https://github.com/kazuho/citron/commit/4c3325f4d340afb235dcd2149c364047f129916f). The active-lane correction was adapted from the community branch. This branch **does not** merge the [data-parallelism branch](https://github.com/marunsct/citron/tree/data-parallelism) or replace Citron with PolyStrata. It reads the same-model [PolyStrata-style expert profile format](https://github.com/simplexai-labs/PolyStrata/blob/main/docs/models/qwen4.md). No performance ranking of other forks is claimed.
 
-#### 128K on a 16 GB card
+See [commit provenance and measured changes](docs/windows-rdna4-tuning.md), [inherited build and model notes](README.upstream.md), and the [original benchmark suite](benchmark.md).
 
-For this model, Citron's automatic prompt batch is 4,096 once the context reaches 32K. That scratch space is what pushes 128K past 16 GB. `--prefill-batch` now also works with `--listen`, and `--prefill-batch 512` fits 128K:
+## Build and start on Windows
 
-| Setup (RX 9070 XT, IQ3_XXS) | VRAM in use | Prefill | Decode |
-| --- | ---: | ---: | ---: |
-| 128K, `--prefill-batch 512`, 108,734-token prompt (three codes at start, middle and end, all found) | 15.9 GB | 3,216 tok/s | 165 tok/s |
-| 80K, `--prefill-batch 512`, DFlash2 Q8, 70,084-token prompt | 15.9 GB | 3,702 tok/s | 287 tok/s |
-| 80K with DFlash2, short prompts | 15.9 GB | — | 373 code / 174 Portuguese prose |
+Use RubyInstaller with MSYS2 UCRT64, Rake, CMake, Ninja, GNU Make, an OpenMP-capable C/C++ toolchain, Vulkan headers/loader, `glslc`, SPIR-V Tools, Git LFS and `unzip`. Install the Ruby `webrick` gem for HTTP serving. Run the build with the UCRT tools on your PATH.
 
-With DFlash2, 96K uses 16.1 GB and leaves no room for anything else on the card; 112K and 128K spill into system memory. The drafter keeps about 0.36 GB of readback buffers in system memory by design. Without the drafter, 8 code tasks × 12 seeded samples passed 86/96 at a mean 170.6 tok/s.
-
-## Build
-
-Install Ruby and its development headers, Rake, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, `glslc`, SPIR-V Tools, Git LFS, and `unzip`. The chat UI also requires the Ruby `webrick` gem.
-
-From the checkout, build Citron with the following commands:
-
-```sh
-git submodule update --init
+```powershell
+git clone --branch windows-rdna4 https://github.com/mourdo1-dot/citron.git
+cd citron
+git submodule update --init --recursive
 rake
 ```
 
-We recommend using the GSQ-RCO models from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF). Save them with the names below:
+Download the paired [ISTA-DASLab GGUF files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and place them together under `models`, using the filenames in the [model download notes](README.upstream.md#build). The Q8_0 drafter and optional vision projector are separate files. For the measured expert placement path, supply a **profile for this exact model** as `models/expert-profile.txt` or set `CITRON_EXPERT_PROFILE`. The file is one `layer expert count` record per line. Without a usable profile, Citron can fall back to moving whole layer groups; do not expect the same 256K speed. Model files, learned profiles, launch scripts from the test PC, and cached sessions are not included.
 
-| Download | Save as |
-| --- | --- |
-| [IQ3_XXS model (15.5 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` |
-| [Shared Q8_0 n-gram table (21.8 GB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` |
-
-Citron also supports [Unsloth's UD-IQ4_XS or UD-Q4_K_M files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
-
-## Using Citron
-
-Start the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1`. Pass the first shard with `--model`; Citron finds the second shard in the same directory.
-
-```sh
-bin/citron --listen --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+```powershell
+$env:CITRON_PRELOAD = '1'
+$env:CITRON_DFLASH2_FAST_START = '1'
+$env:CITRON_EXPERT_FOLLOWING = 'on'
+$env:CITRON_VRAM_FRACTION = '0.90'
+New-Item -ItemType Directory -Force sessions | Out-Null
+ruby bin/citron --listen 127.0.0.1:8081 --alias citron-256k `
+  --model '.\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf' `
+  --draft '.\models\Qwen4-35B-A3B-DFlash2-Q8_0.gguf' `
+  --context-size 262144 --prefill-batch 4096 --cache-file '.\sessions\citron-256k.sessions' `
+  --langfix --temperature 1.0 --top-p 0.95 --top-k 20 --presence-penalty 0
 ```
 
-Use that base URL in your client. Get the model ID from `GET /v1/models` and send messages to `POST /v1/chat/completions`. For browser access, open the [bundled chat UI](http://127.0.0.1:8080/).
+Set your client's OpenAI-compatible base URL to `http://127.0.0.1:8081/v1` and use the `citron-256k` model ID. The endpoint is deliberately loopback-only and has no authentication. If the driver reports less VRAM, try a lower context or batch before raising the VRAM budget. The 90% setting is the test PC's setting, not a universal recommendation.
 
-To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
+### Reproduce a comparison
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
+1. Keep the model shards, draft, driver, expert profile, context and batch fixed. Compare one change at a time; don't run two engines on the GPU at once.
+2. Send the same text through `/v1/completions` for fresh prefill; use a fixed seed and `temperature: 0` for output parity. Record input tokens, elapsed time and the returned `timings`.
+3. For a cached follow-up, send the same message prefix and `prompt_cache_key`, then append the same new turn. Check the actual cached token count and report first-token wait separately from prefill and decode throughput.
+4. For startup, time until `graph and session preload complete`. Separate a physical cold read from a restart with Windows' file cache warm. Report whether a saved session was restored.
 
-### DFlash2 Drafter
-
-For speculative decoding, download gufo-org’s BF16 GGUF conversion of RadixArk’s Qwen4-35B-A3B drafter. [Download the BF16 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/66d7eb473e4a26ce6331e7cf78a2551b439e341a/Qwen4-35B-A3B-DFlash2-BF16.gguf) · [Original RadixArk checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-
-From the download directory, use llama.cpp’s `llama-quantize` to convert the drafter to Q8_0 while keeping its selector tables in BF16.
-
-```sh
-draft_gguf="$PWD/Qwen4-35B-A3B-DFlash2-Q8_0.gguf"
-llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf "$draft_gguf" q8_0
-```
-
-Add `--draft "$draft_gguf"` to the `bin/citron` command to enable DFlash2.
-
-### Images
-
-To accept images, download the [vision projector (903 MB)](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf) and pass its path with `--mmproj /path/to/mmproj-Qwen4-35B-A3B-BF16.gguf`. Chat messages can then include images as `image_url` parts with base64 data URLs. Citron encodes each image on the CPU with llama.cpp’s mtmd, which maps the projector (about 0.9 GB) from the file, so the system can reclaim its pages between images.
-
-### Fixing Language Mixtures
-
-Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
-
-### Raising the Reasoning Temperature
-[@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
-
-### Three-pass Adapter
-
-Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
-
-### Contexts Larger Than VRAM
-
-`--context-size` accepts up to the model's 1,048,576 tokens. When the arenas do not fit in VRAM, Citron keeps the K/V caches of the first attention layers in system memory and prints which layers it moved. Decode reads the selected positions of those caches over PCIe; the indexer's pooled keys stay in VRAM. Prefill attention reads a VRAM copy of each moved cache, refilled before the layer. Citron compares the arenas with the driver's VRAM budget, less the VRAM that other programs use, less `CITRON_VRAM_MARGIN_MIB` (default 256). To choose the layers, set `CITRON_HOST_KV=3,7`. To keep every cache in VRAM, set `CITRON_HOST_KV=none`.
-
-On an RX 7900 XTX that also drove the desktop, each moved layer cost about 1.5% of decode speed. A 945,623-token prompt with `--context-size 1048576` moved five layers, prefilled at 2,796 tokens/s and decoded at 163 tokens/s.
-
-### Command-line Mode
-
-Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.
-
-```sh
-echo 'What is the purpose of HTTP caching?' | bin/citron --model /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-```
-
-## Frequently Asked Questions
-
-### Any plan to support other models or video cards?
-
-No. But you can fork the repository and have an AI agent adjust the code. Forks are listed on the [wiki](https://github.com/kazuho/citron/wiki).
-
-Citron takes a minimalist approach. It is easy for the agents to vibe code support for new models or GLSL shaders optimized for each deployment.
-
-See the [Windows / RDNA4 tuning summary](docs/windows-rdna4-tuning.md) for fork history, changes, and measured results.
+Licensed as in the original repository. See [LICENSE](LICENSE).
