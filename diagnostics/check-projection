@@ -35,7 +35,7 @@ vk.open(arena_bytes, shader) do |ctx, arena|
     arena[input_word * 4, input.bytesize] = input
     vk.check(vk.run(ctx))
     if bench && seed == 41
-      abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
+      abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.match?(/7900 XTX|GFX1[12]/)
       times = 36.times.map do
         start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         vk.check(vk.run(ctx))

@@ -100,7 +100,7 @@ def replay(model, ids, input, chunk, tile, shader, rows_per_cluster: 1, segmente
   output = index+order.size
   output_bytes = ids.size*rows*4
   vk.open(output*4+output_bytes,'build/prepare.spv') do |ctx,mem|
-    raise 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
+    raise 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.match?(/7900 XTX|GFX1[12]/)
     format = Citron::Qwen4::TILES.fetch(gate.type).first
     add = wave32 ? :add_wave32_variant : :add_variant
     vk.check(vk.public_send(add,ctx,shader,shader.bytesize,2,[256+format,format].pack('L2')))

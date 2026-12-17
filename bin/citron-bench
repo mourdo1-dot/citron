@@ -271,10 +271,13 @@ files = [options[:model],prompt,options[:expect]]
 files << draft if draft
 files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
 if options[:vram]
-  card = Dir.glob('/sys/class/drm/card*/device/device').find do |path|
-    path.match?(%r{/card[0-9]+/device/device$}) && File.read(path).strip == '0x744c'
+  cards = Dir.glob('/sys/class/drm/card*/device/vendor').select do |path|
+    dir = File.dirname(path)
+    path.match?(%r{/card[0-9]+/device/vendor$}) && File.read(path).strip == '0x1002' &&
+      File.file?(File.join(dir,'mem_info_vram_used')) && File.file?(File.join(dir,'mem_info_vram_total'))
   end
-  abort 'RX 7900 XTX VRAM counter unavailable' unless card
+  card = cards.max_by { |path| Integer(File.read(File.join(File.dirname(path),'mem_info_vram_total'))) }
+  abort 'AMD GPU VRAM counter unavailable' unless card
   counter = File.join(File.dirname(card),'mem_info_vram_used')
   total = Integer(File.read(File.join(File.dirname(card),'mem_info_vram_total')))
   baseline = peak = Integer(File.read(counter))
@@ -287,7 +290,7 @@ if options[:vram]
   at_exit do
     sampler.kill.join
     gib = 1024.0**3
-    warn 'RX 7900 XTX board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
+    warn 'AMD board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
       [baseline/gib,peak/gib,(peak-baseline)/gib,total/gib]
   end
 end

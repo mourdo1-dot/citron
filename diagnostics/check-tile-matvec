@@ -27,7 +27,7 @@ File.open(model.path, 'rb') do |io|
     w = qx + cols/32*10
     out = w + rows*stride/4
     vk.open((out+rows)*4, File.join(build,'prepare.spv')) do |ctx, arena|
-      abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.include?('7900 XTX')
+      abort 'expected RX 7900 XTX' unless vk.device_name(ctx).to_s.match?(/7900 XTX|GFX1[12]/)
       code = File.binread(File.join(build,'tile_matvec.spv'))
       vk.check(vk.add_variant(ctx, code, code.size, 2, [format,0].pack('L2')))
       arena[0,tables.size] = tables

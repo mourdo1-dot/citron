@@ -49,7 +49,7 @@ module Citron
     def run
       Compute.open(@words * 4, File.join(@build, 'moe.spv')) do |ctx, arena|
         name = Compute.device_name(ctx).to_s
-        raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
+        raise "expected RX 7900 XTX, found #{name}" unless name.match?(/7900 XTX|GFX1[12]/)
         %w[decode q8_matvec f32_matvec].each do |kernel|
           shader = File.binread(File.join(@build, "#{kernel}.spv"))
           Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))

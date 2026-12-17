@@ -15,7 +15,7 @@ prompt_sel = ranked+1+2*tiles256
 prompt_last = prompt_sel+keep+1
 vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.device_name(ctx).to_s
-  abort "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
+  abort "expected RX 7900 XTX, found #{name}" unless name.match?(/7900 XTX|GFX1[12]/)
   puts name
   code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
   vk.check(vk.add_kernel(ctx, code, code.bytesize))
