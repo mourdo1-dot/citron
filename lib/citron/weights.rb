@@ -66,6 +66,9 @@ module Citron
       ->(input, output, count) { dequantize(type, input, output, count) }
     end
 
+    # CITRON_PREFETCH=off turns off reading the next prompt batch's n-gram rows ahead.
+    def self.prefetch_off? = ENV['CITRON_PREFETCH'] == 'off'
+
     class MappedRows
       def initialize(path,tensor)
         @cols,@rows = tensor.dims
@@ -86,6 +89,13 @@ module Citron
         status = Weights.gather_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4,copies,data,prefetch ? 1 : 0)
         raise RangeError, 'invalid embedding row or type' unless status.zero?
         data
+      end
+
+      # Ask the OS for these rows' pages in the background (see citron_prefetch_rows). Advisory: never raises
+      # for a read that did not happen.
+      def prefetch_packed(ids)
+        return if ids.empty? || !@mapping || Weights.prefetch_off?
+        Weights.prefetch_rows(@data,@type,@cols,@rows,ids,ids.bytesize/4)
       end
 
       def close

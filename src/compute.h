@@ -8,8 +8,9 @@ int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t
 int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave);
 int citron_add_kernel(Compute *c, const uint32_t *code, size_t length);
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes);
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int host_staging);
 uint32_t citron_mapped_bytes(Compute *c);
+int citron_vram(Compute *c, uint64_t out[3]);
 void *citron_mapped(Compute *c);
 const char *citron_device_name(Compute *c);
 void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
@@ -17,6 +18,17 @@ void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
 void citron_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citron_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups);
 int citron_upload(Compute *c);
+int citron_upload_placed(Compute *c, int place);
+int citron_local_in_host(Compute *c);
+int citron_upload_split(Compute *c, const uint64_t *ranges, uint32_t count);
+int citron_sparse_probe(Compute *c, uint64_t *page);
+uint64_t citron_host_bytes(Compute *c);
+int citron_exchange_ready(Compute *c);
+int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count);
+int citron_page_in_host(Compute *c, uint64_t offset);
+int citron_kv_buffer(Compute *c, uint32_t bytes, uint32_t stage_bytes);
+int citron_transfer_host_kv(Compute *c, uint32_t offset, void *data, uint32_t bytes, int upload);
+int citron_device_memory(int gpu_index, uint64_t *budget, uint64_t *used, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
 int citron_upload_region(Compute *c, Compute *owner, uint32_t offset);
 int citron_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t bytes, int upload);
 int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count);

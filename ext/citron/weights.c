@@ -86,6 +86,15 @@ static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE r
                                  repeat, citron_buffer_output(dest, bytes), NUM2INT(prefetch)));
 }
 
+static VALUE prefetch(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE rows, VALUE ids, VALUE count) {
+    enum ggml_type type = weight_type(format);
+    int c = NUM2INT(cols), n = NUM2INT(count);
+    unsigned r = NUM2UINT(rows);
+    if (n < 0) rb_raise(rb_eArgError, "invalid prefetch dimensions");
+    const void *src = citron_buffer_input(mapping, product(row_bytes(type, c), r));
+    return INT2NUM(citron_prefetch_rows(src, type, c, r, citron_buffer_input(ids, n * sizeof(uint32_t)), n));
+}
+
 static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE depth,
                       VALUE multipliers, VALUE offsets, VALUE sizes, VALUE per_gram,
                       VALUE eos, VALUE rows) {
@@ -109,6 +118,7 @@ void citron_init_weights(VALUE citron) {
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
+    rb_define_singleton_method(mod, "prefetch_rows", prefetch, 6);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);
     rb_define_singleton_method(mod, "ple_rows", ple_rows, 10);
 }

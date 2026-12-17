@@ -1,11 +1,15 @@
 #include "compute.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <pdh.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
+#define EXTRA_COMMANDS 31  /* modes 2..32: general prompt tails use 25-30 */
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
@@ -13,6 +17,7 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
     int owns_device, profile_mode, recording_mode, wave32;
+    uint32_t wmma_gfx12; /* 1 on RDNA4: cooperative matrices use the gfx12 lane layout */
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -21,7 +26,24 @@ struct Compute {
     VkBuffer local_buffer, workspace;
     VkDeviceMemory workspace_memory;
     uint32_t workspace_bytes;
-    int owns_workspace, borrows_local;
+    int owns_workspace, borrows_local, place, local_in_host, sparse;
+    VkDeviceMemory host_memory;      /* system-RAM pages of a split (sparse) arena */
+    /* Where each page of a split arena is bound now (0 VRAM, 1 system RAM) and at which offset of that memory,
+       so that pages can trade places (citron_exchange_ranges). */
+    uint8_t *page_host; uint64_t *page_memory_offset; uint64_t page_size, page_count;
+    VkBuffer exchange_buffer; VkDeviceMemory exchange_memory;
+    uint64_t *split_ranges, host_bytes; /* byte ranges asked to live in system RAM; bytes that did */
+    uint32_t split_count;
+    VkBuffer kv_buffer;
+    VkDeviceMemory kv_memory;
+    void *kv_mapped;
+    uint32_t kv_bytes;
+    int kv_separate;
+    // Prefill copy of one group's host K/V cache in VRAM, shared by all groups.
+    VkBuffer kv_stage;
+    VkDeviceMemory kv_stage_memory;
+    uint32_t kv_stage_bytes;
+    int owns_stage;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
     VkBuffer buffer;
@@ -62,12 +84,26 @@ void citron_free(Compute *c) {
         }
         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
+        vkFreeMemory(c->device, c->host_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
+        vkDestroyBuffer(c->device, c->kv_buffer, NULL);
+        vkFreeMemory(c->device, c->kv_memory, NULL);
+        if (c->owns_stage) {
+            vkDestroyBuffer(c->device, c->kv_stage, NULL);
+            vkFreeMemory(c->device, c->kv_stage_memory, NULL);
+        }
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
+    if (c->device && c->exchange_buffer) {
+        vkDestroyBuffer(c->device, c->exchange_buffer, NULL);
+        vkFreeMemory(c->device, c->exchange_memory, NULL);
+    }
     free(c->spans);
+    free(c->split_ranges);
+    free(c->page_host);
+    free(c->page_memory_offset);
     free(c);
 }
 
@@ -78,8 +114,8 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
 
 static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
     if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
-    VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
-    uint32_t data[4] = {0};
+    VkSpecializationMapEntry entries[5] = {{0,0,4},{1,4,4}};
+    uint32_t data[5] = {0};
     if (count) memcpy(data, values, count*sizeof(*data));
     if (c->workspace_bytes) {
         entries[count] = (VkSpecializationMapEntry){2, count*4, 4};
@@ -87,6 +123,9 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
         entries[count] = (VkSpecializationMapEntry){3, count*4, 4};
         data[count++] = c->shared_mask;
     }
+    /* Constant 7 selects the gfx12 fragment layout (shaders/wmma_layout.glsl). */
+    entries[count] = (VkSpecializationMapEntry){7, count*4, 4};
+    data[count++] = c->wmma_gfx12;
     VkSpecializationInfo spec = {count, entries, count*4, data};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = length, .pCode = code};
     VkShaderModule shader;
@@ -97,7 +136,7 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
         .requiredSubgroupSize = 32};
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
+        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = &spec}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
@@ -122,10 +161,7 @@ int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
 }
 
 #define CHECK(call) do { rc = (call); if (rc != VK_SUCCESS) goto fail; } while (0)
-// CPU-written arenas and readback spans live in system memory: the arena is
-// copied to device memory by citron_upload, so staging it in VRAM would hold a
-// second copy there while it loads, and the CPU writes cached memory faster.
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int transfer) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -142,7 +178,21 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
+        // Readback spans carry tens of KiB of features per accepted token back to the CPU.
+        // The first, arena-sized buffer only stages the weights for citron_upload and is
+        // compacted away right after it. Keep it in system memory: in the host-visible VRAM
+        // window (ReBAR/SAM) it doubled the VRAM of every group while it uploaded, and on
+        // Windows, where the driver does not move it out, the last group failed with
+        // VK_ERROR_OUT_OF_DEVICE_MEMORY. CITRON_STAGING=vram restores the old choice.
+        static int staging_vram = -1;
+        if (staging_vram < 0) { const char *e = getenv("CITRON_STAGING"); staging_vram = e && !strcmp(e, "vram"); }
+        // Match upstream's host-cached staging and readback preference by default.
         int score=2*cached + !local;
+        if (!transfer && staging_vram) score=local;
+#ifdef _WIN32
+        // Do not let a cached ReBAR heap outrank system RAM for the full initial arena.
+        if (!transfer && !staging_vram) score=2*!local + cached;
+#endif
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -157,59 +207,64 @@ fail:
     return rc;
 }
 
-/* Citron's matrix kernels are written for the RDNA3 fragment layout (RDNA4
- * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
-static int rdna3(const VkPhysicalDeviceProperties *props) {
-    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+/* Cooperative-matrix generation of a Radeon: 11 (RDNA3), 12 (RDNA4) or 0.
+ * RADV names carry the gfx target ("RADV GFX1201"); other drivers only the
+ * model. CITRON_WMMA=gfx11|gfx12 overrides the guess. */
+static int radeon_generation(const VkPhysicalDeviceProperties *props) {
+    const char *force = getenv("CITRON_WMMA");
+    if (force && !strcmp(force, "gfx11")) return 11;
+    if (force && !strcmp(force, "gfx12")) return 12;
     if (props->vendorID != 0x1002) return 0;
-    for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
-        if (strstr(props->deviceName, names[i])) return 1;
+    const char *name = props->deviceName;
+    if (strstr(name, "GFX12")) return 12;
+    if (strstr(name, "GFX11")) return 11;
+    static const char *const rdna4[] = {"RX 9070", "RX 9060", "AI PRO R9700", "AI PRO R9600"};
+    static const char *const rdna3[] = {"RX 7900", "RX 7800", "RX 7700", "RX 7650", "RX 7600", "PRO W7"};
+    for (size_t i = 0; i < sizeof(rdna4)/sizeof(*rdna4); ++i) if (strstr(name, rdna4[i])) return 12;
+    for (size_t i = 0; i < sizeof(rdna3)/sizeof(*rdna3); ++i) if (strstr(name, rdna3[i])) return 11;
     return 0;
 }
 
-/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
- * (the target), then another discrete GPU, then an integrated one. */
+/* The first RDNA3 or RDNA4 Radeon, or the one at index. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
-    uint32_t count = 0;
-    VkResult rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
-    if (rc != VK_SUCCESS) return rc;
-    VkPhysicalDevice *devices = calloc(count ? count : 1, sizeof(*devices));
-    if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    rc = vkEnumeratePhysicalDevices(instance, &count, devices);
-    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) { free(devices); return rc; }
-    int best = -1, best_rank = 3;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (index >= 0 && i != (uint32_t)index) continue;
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (!rdna3(&p)) {
-            if (index >= 0)
-                snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                         "Vulkan GPU %u is %s. Citron requires an RDNA3 Radeon.", i, p.deviceName);
-            continue;
+    VkResult rc;
+    do {
+        uint32_t count = 0;
+        rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
+        if (rc != VK_SUCCESS) return rc;
+        if (!count) break;
+        VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
+        if (!devices) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        rc = vkEnumeratePhysicalDevices(instance, &count, devices);
+        if (rc == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (index >= 0 && i != (uint32_t)index) continue;
+                vkGetPhysicalDeviceProperties(devices[i], props);
+                if (radeon_generation(props)) {
+                    *gpu = devices[i];
+                    free(devices);
+                    return VK_SUCCESS;
+                }
+                if (index >= 0) {
+                    snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
+                             "Vulkan GPU %d is %s. Citron requires an RDNA3 or RDNA4 Radeon (set CITRON_WMMA=gfx11 or gfx12 to override).", index, props->deviceName);
+                }
+            }
         }
-        int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
-        if (rank < best_rank) { best = (int)i; best_rank = rank; *props = p; }
-    }
-    if (best >= 0) {
-        *gpu = devices[best];
-        error[0] = 0;
         free(devices);
-        return VK_SUCCESS;
-    }
-    free(devices);
+    } while (rc == VK_INCOMPLETE);
+    if (rc != VK_SUCCESS) return rc;
     if (!error[0]) {
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
+            strcpy(error, "No RDNA3 or RDNA4 Radeon is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int host_staging) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -225,6 +280,8 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
         c->wave32 = parent->wave32;
+        c->wmma_gfx12 = parent->wmma_gfx12;
+        c->sparse = parent->sparse;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -237,6 +294,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         CHECK(vkCreateInstance(&instance, NULL, &c->instance));
         CHECK(select_gpu(c->instance, gpu_index, &gpu, &props, device_error));
         c->gpu = gpu;
+        c->wmma_gfx12 = radeon_generation(&props) == 12;
         uint32_t n = 0;
         memcpy(c->name, props.deviceName, sizeof(c->name));
         if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -246,6 +304,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
         while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
         timestamps = family < n && families[family].timestampValidBits == 64;
+        int sparse_queue = family < n && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         free(families);
         if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         float priority = 1;
@@ -255,6 +314,10 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
         vkGetPhysicalDeviceFeatures2(gpu, &features);
         if (!v13.shaderIntegerDotProduct) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        /* Sparse binding lets one arena keep its rarely used expert pages in system RAM. */
+        const char *no_sparse = getenv("CITRON_SPARSE");
+        c->sparse = sparse_queue && features.features.sparseBinding && !(no_sparse && no_sparse[0] == '0');
+        VkPhysicalDeviceFeatures enabled = {.sparseBinding = c->sparse ? VK_TRUE : VK_FALSE};
         VkPhysicalDeviceSubgroupSizeControlProperties subgroup = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
         VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
@@ -283,29 +346,39 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
+            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions,
+            .pEnabledFeatures = &enabled};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes));
+    // An arena that citron_upload copies to device memory is staged in
+    // system memory, so loading it does not hold a second copy in VRAM.
+    CHECK(create_mapped_buffer(c,bytes,host_staging));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
-    VkDescriptorSetLayoutBinding binding[8];
+    VkDescriptorSetLayoutBinding binding[10];
     for (uint32_t i=0; i<bindings; ++i)
         binding[i] = (VkDescriptorSetLayoutBinding){.binding=i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
     if (workspace_bytes) binding[0].descriptorCount = 2;
+    // Binding 8: the K/V cache, the arena itself unless citron_kv_buffer
+    // places it in system memory.
+    // Binding 9: the K/V cache as prefill attention reads it, the arena
+    // itself or the shared VRAM copy of a host cache.
+    for (uint32_t i=0; i<2; ++i)
+        binding[bindings+i] = (VkDescriptorSetLayoutBinding){.binding=8+i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
     VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = bindings, .pBindings = binding};
+        .bindingCount = bindings+2, .pBindings = binding};
     CHECK(vkCreateDescriptorSetLayout(c->device, &sl, NULL, &c->set_layout));
     VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 64};
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &c->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(vkCreatePipelineLayout(c->device, &pl, NULL, &c->layout));
     CHECK(citron_add_kernel(c, code, length));
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + (workspace_bytes != 0)};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + 2 + (workspace_bytes != 0)};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     CHECK(vkCreateDescriptorPool(c->device, &dp, NULL, &c->descriptors));
@@ -316,6 +389,15 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 8;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 9;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 0;
+    if (parent && parent->kv_stage) {
+        c->kv_stage = parent->kv_stage;
+        c->kv_stage_bytes = parent->kv_stage_bytes;
+    }
     if (workspace_bytes) {
         if (parent) {
             if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
@@ -372,6 +454,31 @@ fail:
 }
 
 uint32_t citron_mapped_bytes(Compute *c) { return c->mapped_bytes; }
+
+/* VRAM of the device-local heaps: out[0] in use (all processes on Windows, per VK_EXT_memory_budget),
+ * out[1] this process's budget, out[2] heap size. Returns 0 without the extension (out[2] still set). */
+int citron_vram(Compute *c, uint64_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    uint32_t n = 0;
+    int budget_ext = 0;
+    vkEnumerateDeviceExtensionProperties(c->gpu, NULL, &n, NULL);
+    VkExtensionProperties *ext = calloc(n ? n : 1, sizeof(*ext));
+    if (ext) {
+        vkEnumerateDeviceExtensionProperties(c->gpu, NULL, &n, ext);
+        for (uint32_t i = 0; i < n; ++i) budget_ext |= !strcmp(ext[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        free(ext);
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+        .pNext = budget_ext ? &budget : NULL};
+    vkGetPhysicalDeviceMemoryProperties2(c->gpu, &props);
+    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+        if (!(props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        out[2] += props.memoryProperties.memoryHeaps[i].size;
+        if (budget_ext) { out[0] += budget.heapUsage[i]; out[1] += budget.heapBudget[i]; }
+    }
+    return budget_ext;
+}
 void *citron_mapped(Compute *c) { return c->mapped; }
 const char *citron_device_name(Compute *c) { return c->name; }
 
@@ -421,27 +528,248 @@ static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAcce
 
 // Upload the initialized arena once. Only the per-token input and output ranges
 // cross the host bus on replay. The other callers can still use a mapped arena.
-static int allocate_local(Compute *c) {
+/* Where an arena's working copy lives: 0 VRAM, 1 system RAM the GPU reads over PCIe, 2 VRAM and
+ * system RAM if VRAM is full. Windows does not page a full card out like Linux does, so a group that
+ * does not fit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY instead of running slower. */
+static int memory_type(Compute *c, uint32_t bits, int host) {
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    int best = -1, best_score = -1;
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags f = mem.memoryTypes[i].propertyFlags;
+        if (!(bits & (1u << i))) continue;
+        int local = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        int visible = (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        int cached = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        int score;
+        if (!host) score = local ? 2 + !visible : -1;   /* plain VRAM first, then the BAR window */
+        else score = !local && visible ? 2 + !cached : -1; /* write-combined system RAM reads fastest from the GPU */
+        if (score > best_score) { best = (int)i; best_score = score; }
+    }
+    return best;
+}
+
+static int allocate_local_in(Compute *c, int host) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
-    VkPhysicalDeviceMemoryProperties mem;
-    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    int type = memory_type(c, req.memoryTypeBits, host);
+    if (type < 0) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = i};
+        .allocationSize = req.size, .memoryTypeIndex = (uint32_t)type};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
     CHECK(vkBindBufferMemory(c->device, c->local_buffer, c->local_memory, 0));
+    c->local_in_host = host;
     return VK_SUCCESS;
+fail:
+    if (c->local_memory) { vkFreeMemory(c->device, c->local_memory, NULL); c->local_memory = VK_NULL_HANDLE; }
+    if (c->local_buffer) { vkDestroyBuffer(c->device, c->local_buffer, NULL); c->local_buffer = VK_NULL_HANDLE; }
+    return rc;
+}
+
+/* Split arena: one sparse buffer whose pages live in VRAM, except the pages that lie wholly inside
+ * c->split_ranges, which live in system RAM. Shaders see one ordinary storage buffer. */
+static int allocate_local_split(Compute *c) {
+    VkResult rc;
+    uint8_t *host_page = NULL;
+    VkSparseMemoryBind *binds = NULL;
+    if (!c->sparse) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+        .size = c->bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
+    int vram = memory_type(c, req.memoryTypeBits, 0), host = memory_type(c, req.memoryTypeBits, 1);
+    if (vram < 0 || host < 0 || !req.alignment) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+    uint64_t page = req.alignment, pages = (req.size + page - 1) / page;
+    host_page = calloc(pages, 1);
+    binds = calloc(pages, sizeof(*binds));
+    free(c->page_host); free(c->page_memory_offset);
+    c->page_host = calloc(pages, 1);
+    c->page_memory_offset = calloc(pages, sizeof(uint64_t));
+    c->page_size = page; c->page_count = pages;
+    if (!host_page || !binds || !c->page_host || !c->page_memory_offset) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+    for (uint32_t i = 0; i < c->split_count; ++i) {
+        uint64_t first = (c->split_ranges[2*i] + page - 1) / page, last = c->split_ranges[2*i+1] / page;
+        for (uint64_t p = first; p < last && p < pages; ++p) host_page[p] = 1;
+    }
+    uint64_t host_bytes = 0;
+    for (uint64_t p = 0; p < pages; ++p) host_bytes += host_page[p] ? page : 0;
+    uint64_t vram_bytes = pages * page - host_bytes;
+    if (vram_bytes) {
+        VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = vram_bytes, .memoryTypeIndex = (uint32_t)vram};
+        CHECK(vkAllocateMemory(c->device, &a, NULL, &c->local_memory));
+    }
+    if (host_bytes) {
+        VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = host_bytes, .memoryTypeIndex = (uint32_t)host};
+        CHECK(vkAllocateMemory(c->device, &a, NULL, &c->host_memory));
+    }
+    uint32_t n = 0;
+    uint64_t vram_cursor = 0, host_cursor = 0;
+    for (uint64_t p = 0; p < pages;) {
+        uint64_t q = p;
+        while (q < pages && host_page[q] == host_page[p]) ++q;
+        uint64_t bytes = (q - p) * page;
+        int in_host = host_page[p];
+        binds[n++] = (VkSparseMemoryBind){.resourceOffset = p * page, .size = bytes,
+            .memory = in_host ? c->host_memory : c->local_memory, .memoryOffset = in_host ? host_cursor : vram_cursor};
+        for (uint64_t r = p; r < q; ++r) {
+            c->page_host[r] = (uint8_t)in_host;
+            c->page_memory_offset[r] = (in_host ? host_cursor : vram_cursor) + (r - p) * page;
+        }
+        if (in_host) host_cursor += bytes; else vram_cursor += bytes;
+        p = q;
+    }
+    VkSparseBufferMemoryBindInfo buffer_binds = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
+    VkBindSparseInfo info = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer_binds};
+    CHECK(vkQueueBindSparse(c->queue, 1, &info, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(c->queue));
+    free(host_page);
+    free(binds);
+    c->host_bytes = host_bytes;
+    c->local_in_host = 0;
+    return VK_SUCCESS;
+fail:
+    free(host_page);
+    free(binds);
+    if (c->local_memory) { vkFreeMemory(c->device, c->local_memory, NULL); c->local_memory = VK_NULL_HANDLE; }
+    if (c->host_memory) { vkFreeMemory(c->device, c->host_memory, NULL); c->host_memory = VK_NULL_HANDLE; }
+    if (c->local_buffer) { vkDestroyBuffer(c->device, c->local_buffer, NULL); c->local_buffer = VK_NULL_HANDLE; }
+    return rc;
+}
+
+/* 1 and the sparse page size when split arenas can put pages in system RAM on this device. */
+int citron_sparse_probe(Compute *c, uint64_t *page) {
+    *page = 0;
+    if (!c->sparse) return 0;
+    VkBuffer probe;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+        .size = 1 << 20, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vkCreateBuffer(c->device, &bi, NULL, &probe) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, probe, &req);
+    vkDestroyBuffer(c->device, probe, NULL);
+    if (memory_type(c, req.memoryTypeBits, 0) < 0 || memory_type(c, req.memoryTypeBits, 1) < 0 || !req.alignment) return 0;
+    *page = req.alignment;
+    return 1;
+}
+
+uint64_t citron_host_bytes(Compute *c) { return c->local_in_host ? c->bytes : c->host_bytes; }
+
+/* After horrified-dev/citron 014c27c and 4c757bb. Pages of a split arena trade places: for each [a, b, bytes]
+   (whole pages), the contents of a and b are swapped through a small VRAM buffer, then so is the memory behind
+   them, so each range keeps its own contents and only where it lives changes. The GPU must be idle. A range
+   that moves from system RAM to VRAM is read faster afterwards; no result changes. */
+#define EXCHANGE_BYTES (4u << 20)
+
+int citron_exchange_ready(Compute *c) {
+    if (c->exchange_buffer) return VK_SUCCESS;
+    if (!c->page_host || !c->local_buffer) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkResult rc;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = EXCHANGE_BYTES,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->exchange_buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->exchange_buffer, &req);
+    int type = memory_type(c, req.memoryTypeBits, 0);
+    if (type < 0) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+    VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = (uint32_t)type};
+    CHECK(vkAllocateMemory(c->device, &a, NULL, &c->exchange_memory));
+    CHECK(vkBindBufferMemory(c->device, c->exchange_buffer, c->exchange_memory, 0));
+    return VK_SUCCESS;
+fail:
+    if (c->exchange_buffer) vkDestroyBuffer(c->device, c->exchange_buffer, NULL);
+    c->exchange_buffer = VK_NULL_HANDLE;
+    return rc;
+}
+
+int citron_exchange_ranges(Compute *c, const uint64_t *triples, uint32_t count) {
+    VkResult rc = citron_exchange_ready(c);
+    if (rc != VK_SUCCESS) return rc;
+    uint64_t page = c->page_size;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
+        if (a % page || b % page || n % page || !n || (a + n) / page > c->page_count || (b + n) / page > c->page_count ||
+            (a < b + n && b < a + n)) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkCommandBuffer tmp;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(c->device, &ca, &tmp));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(tmp, &begin));
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t a = triples[3*i], b = triples[3*i+1], n = triples[3*i+2];
+        for (uint64_t done = 0; done < n; done += EXCHANGE_BYTES) {
+            uint64_t len = n - done < EXCHANGE_BYTES ? n - done : EXCHANGE_BYTES;
+            VkBufferCopy to_scratch = {a + done, 0, len}, b_to_a = {b + done, a + done, len}, scratch_to_b = {0, b + done, len};
+            vkCmdCopyBuffer(tmp, c->local_buffer, c->exchange_buffer, 1, &to_scratch);
+            memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdCopyBuffer(tmp, c->local_buffer, c->local_buffer, 1, &b_to_a);
+            memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdCopyBuffer(tmp, c->exchange_buffer, c->local_buffer, 1, &scratch_to_b);
+            memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+    }
+    memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    CHECK(vkEndCommandBuffer(tmp));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    CHECK(vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(c->queue));
+    vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    /* The memory follows the contents: one bind per page of both sides. */
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) total += 2 * (triples[3*i+2] / page);
+    VkSparseMemoryBind *binds = calloc(total ? total : 1, sizeof(*binds));
+    if (!binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t pa = triples[3*i] / page, pb = triples[3*i+1] / page, pages = triples[3*i+2] / page;
+        for (uint64_t k = 0; k < pages; ++k) {
+            uint8_t h = c->page_host[pa+k]; uint64_t o = c->page_memory_offset[pa+k];
+            c->page_host[pa+k] = c->page_host[pb+k]; c->page_memory_offset[pa+k] = c->page_memory_offset[pb+k];
+            c->page_host[pb+k] = h; c->page_memory_offset[pb+k] = o;
+            uint64_t sides[2] = {pa+k, pb+k};
+            for (int s = 0; s < 2; ++s) {
+                uint64_t q = sides[s];
+                binds[m++] = (VkSparseMemoryBind){.resourceOffset = q * page, .size = page,
+                    .memory = c->page_host[q] ? c->host_memory : c->local_memory, .memoryOffset = c->page_memory_offset[q]};
+            }
+        }
+    }
+    VkSparseBufferMemoryBindInfo buffer_binds = {.buffer = c->local_buffer, .bindCount = m, .pBinds = binds};
+    VkBindSparseInfo info = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer_binds};
+    rc = vkQueueBindSparse(c->queue, 1, &info, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    free(binds);
+    return rc;
 fail:
     return rc;
 }
+
+/* 1 when the page at this byte offset of a split arena is in system RAM, 0 in VRAM, -1 unknown. */
+int citron_page_in_host(Compute *c, uint64_t offset) {
+    if (!c->page_host || !c->page_size || offset / c->page_size >= c->page_count) return -1;
+    return c->page_host[offset / c->page_size];
+}
+
+static int allocate_local_placed(Compute *c, int place) {
+    if (place == 3) return allocate_local_split(c);
+    if (place == 1) return allocate_local_in(c, 1);
+    int rc = allocate_local_in(c, 0);
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && place == 2) rc = allocate_local_in(c, 1);
+    return rc;
+}
+
+int citron_local_in_host(Compute *c) { return c->local_in_host; }
 
 // Recurrent-depth passes share weights in the owner's buffer. Each pass
 // initializes only its disjoint region for state, parameters, and scratch.
@@ -453,13 +781,20 @@ int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
             return VK_ERROR_INITIALIZATION_FAILED;
         c->local_buffer = owner->local_buffer;
         c->borrows_local = 1;
+        c->local_in_host = owner->local_in_host;
     } else {
-        CHECK(allocate_local(c));
+        CHECK(allocate_local_placed(c, c->place));
     }
     VkDescriptorBufferInfo db = {c->local_buffer, 0, c->bytes};
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    if (!c->kv_separate) {
+        for (uint32_t b = 8; b <= 9; ++b) {
+            write.dstBinding = b;
+            vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+        }
+    }
     VkCommandBuffer tmp;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -482,6 +817,132 @@ fail:
 }
 
 int citron_upload(Compute *c) { return citron_upload_region(c, NULL, 0); }
+int citron_upload_placed(Compute *c, int place) { c->place = place; return citron_upload_region(c, NULL, 0); }
+
+/* ranges: count pairs of [start, end) byte offsets to keep in system RAM. */
+int citron_upload_split(Compute *c, const uint64_t *ranges, uint32_t count) {
+    free(c->split_ranges);
+    c->split_ranges = malloc((size_t)count * 2 * sizeof(uint64_t) + 1);
+    if (!c->split_ranges) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (count) memcpy(c->split_ranges, ranges, (size_t)count * 2 * sizeof(uint64_t));
+    c->split_count = count;
+    c->place = 3;
+    return citron_upload_region(c, NULL, 0);
+}
+
+#ifdef _WIN32
+// Dedicated VRAM that all processes use on the adapter with this LUID, from
+// the "GPU Adapter Memory" performance counter. The driver's heap budget
+// does not subtract it, and allocations beyond the difference fail.
+static uint64_t adapter_usage(const uint8_t luid[VK_LUID_SIZE]) {
+    LUID id;
+    memcpy(&id, luid, sizeof(id));
+    wchar_t path[128];
+    swprintf(path, 128, L"\\GPU Adapter Memory(luid_0x%08lX_0x%08lX_phys_0)\\Dedicated Usage",
+             (unsigned long)id.HighPart, (unsigned long)id.LowPart);
+    PDH_HQUERY query;
+    PDH_HCOUNTER counter;
+    PDH_FMT_COUNTERVALUE value;
+    uint64_t bytes = 0;
+    if (PdhOpenQueryW(NULL, 0, &query) != ERROR_SUCCESS) return 0;
+    if (PdhAddEnglishCounterW(query, path, 0, &counter) == ERROR_SUCCESS &&
+        PdhCollectQueryData(query) == ERROR_SUCCESS &&
+        PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, NULL, &value) == ERROR_SUCCESS)
+        bytes = (uint64_t)value.largeValue;
+    PdhCloseQuery(query);
+    return bytes;
+}
+#endif
+
+// Device-local heap budget of the selected GPU and the VRAM other processes
+// already use (Windows only; RADV's budget already subtracts it).
+int citron_device_memory(int gpu_index, uint64_t *budget, uint64_t *used, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    device_error[0] = 0;
+    *budget = *used = 0;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance instance;
+    VkResult rc = vkCreateInstance(&ii, NULL, &instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, device_error);
+    if (rc == VK_SUCCESS) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &mb};
+        vkGetPhysicalDeviceMemoryProperties2(gpu, &mem);
+        for (uint32_t h = 0; h < mem.memoryProperties.memoryHeapCount; ++h)
+            if ((mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[h] > *budget)
+                *budget = mb.heapBudget[h];
+#ifdef _WIN32
+        VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(gpu, &p2);
+        if (id.deviceLUIDValid) *used = adapter_usage(id.deviceLUID);
+#endif
+    }
+    vkDestroyInstance(instance, NULL);
+    return rc;
+}
+
+// Keep this group's K/V cache in host-cached system memory, zeroed, and bind
+// it at binding 8. The GPU reads the selected positions over PCIe.
+int citron_kv_buffer(Compute *c, uint32_t bytes, uint32_t stage_bytes) {
+    VkResult rc;
+    if (!bytes || c->kv_separate || c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->kv_buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->kv_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t i = 0;
+    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+           (mem.memoryTypes[i].propertyFlags & want) != want ||
+           (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = i};
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->kv_memory));
+    CHECK(vkBindBufferMemory(c->device, c->kv_buffer, c->kv_memory, 0));
+    CHECK(vkMapMemory(c->device, c->kv_memory, 0, bytes, 0, &c->kv_mapped));
+    memset(c->kv_mapped, 0, bytes);
+    c->kv_bytes = bytes;
+    VkDescriptorBufferInfo db = {c->kv_buffer, 0, bytes};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->set, .dstBinding = 8,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    // Prefill attention reads a VRAM copy that kv_stage_copy refills from
+    // the host cache before each layer. Later groups reuse the first one.
+    if (stage_bytes) {
+        if (stage_bytes < bytes) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!c->kv_stage || c->kv_stage_bytes < stage_bytes) {
+            VkBufferCreateInfo si = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = stage_bytes,
+                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+            CHECK(vkCreateBuffer(c->device, &si, NULL, &c->kv_stage));
+            vkGetBufferMemoryRequirements(c->device, c->kv_stage, &req);
+            i = 0;
+            while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+                   !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+            if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+            VkMemoryAllocateInfo sa = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = req.size, .memoryTypeIndex = i};
+            CHECK(vkAllocateMemory(c->device, &sa, NULL, &c->kv_stage_memory));
+            CHECK(vkBindBufferMemory(c->device, c->kv_stage, c->kv_stage_memory, 0));
+            c->kv_stage_bytes = stage_bytes;
+            c->owns_stage = 1;
+        }
+        db = (VkDescriptorBufferInfo){c->kv_stage, 0, c->kv_stage_bytes};
+    }
+    write.dstBinding = 9;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    c->kv_separate = 1;
+    return VK_SUCCESS;
+fail:
+    return rc;
+}
 
 // Once the device copy is ready, replace the upload allocation with just
 // the host-visible ranges used by the recorded command buffers.
@@ -508,7 +969,7 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,1);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             if (!(spans[i].device>>32))
@@ -542,6 +1003,18 @@ void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     if (!c->spans && (offset > c->mapped_bytes || bytes > c->mapped_bytes - offset)) return NULL;
     uint32_t host=transfer_offset(c,offset,bytes);
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
+}
+
+// Prompt-cache transfers of a host K/V cache: it is mapped, so after the
+// queue drains a copy is a memcpy.
+int citron_transfer_host_kv(Compute *c, uint32_t offset, void *data, uint32_t bytes, int upload) {
+    if (!c->kv_separate || (offset & 3) || offset > c->kv_bytes || bytes > c->kv_bytes - offset)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc = vkQueueWaitIdle(c->queue);
+    if (rc != VK_SUCCESS) return rc;
+    if (upload) memcpy((char *)c->kv_mapped + offset, data, bytes);
+    else memcpy(data, (char *)c->kv_mapped + offset, bytes);
+    return VK_SUCCESS;
 }
 
 // Copy one chunk of occupied KV rows between the device and mapped staging.

@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "compute.h"
+#include <ruby/thread.h>
 
 typedef struct Context {
     Compute *gpu;
@@ -44,8 +45,8 @@ static Context *context(VALUE value) {
 static Compute *gpu(VALUE value) { return context(value)->gpu; }
 
 static VALUE create(int argc, VALUE *argv, VALUE self) {
-    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index;
-    rb_scan_args(argc, argv, "71", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index);
+    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index, staging;
+    rb_scan_args(argc, argv, "72", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index, &staging);
     int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
     if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
     Context *ancestor = NIL_P(parent) ? NULL : context(parent);
@@ -57,7 +58,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
     char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citron_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
-                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
+                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace), RTEST(staging));
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
     ctx->parent = ancestor;
@@ -117,14 +118,38 @@ static unsigned chain_count(VALUE array, VALUE count) {
     return n;
 }
 
+/* GPU runs wait for the device without Ruby's global lock, so the server's other threads (GET /status for the
+ * work-plan board, the idle session saver) keep answering during a prompt batch. Holding it, a 8192-token batch at
+ * 150K context (4-5 s) outlasted the board's 2.5 s timeout and showed "Local model server is not answering". */
+struct gpu_run {
+    Compute **items;
+    unsigned n;
+    int head, restore, checkpoint, mode;
+    unsigned target_mode;
+    int status;
+};
+
+static void *chain_without_gvl(void *arg) {
+    struct gpu_run *r = arg;
+    r->status = citron_run_chain(r->items, r->n, r->mode);
+    return NULL;
+}
+
+static void *target_without_gvl(void *arg) {
+    struct gpu_run *r = arg;
+    r->status = citron_run_target(r->items, r->n, r->head, r->target_mode, r->restore, r->checkpoint);
+    return NULL;
+}
+
 static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_chain(items, n, NUM2INT(mode));
+    struct gpu_run r = {items, n, 0, 0, 0, NUM2INT(mode), 0, 0};
+    rb_thread_call_without_gvl(chain_without_gvl, &r, NULL, NULL);
     RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    return INT2NUM(r.status);
 }
 
 static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
@@ -132,9 +157,10 @@ static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE 
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    int status = citron_run_target(items, n, NUM2INT(head), NUM2UINT(mode), NUM2INT(restore), NUM2INT(checkpoint));
+    struct gpu_run r = {items, n, NUM2INT(head), NUM2INT(restore), NUM2INT(checkpoint), 0, NUM2UINT(mode), 0};
+    rb_thread_call_without_gvl(target_without_gvl, &r, NULL, NULL);
     RB_ALLOCV_END(storage);
-    return INT2NUM(status);
+    return INT2NUM(r.status);
 }
 
 static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE shared_mask) {
@@ -154,8 +180,56 @@ static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
     return INT2NUM(citron_upload_region(gpu(ctx), gpu(owner), NUM2UINT(offset)));
 }
 
+static VALUE r_upload_placed(VALUE self, VALUE ctx, VALUE place) {
+    return INT2NUM(citron_upload_placed(gpu(ctx), NUM2INT(place)));
+}
+
+static VALUE r_local_in_host(VALUE self, VALUE ctx) {
+    return citron_local_in_host(gpu(ctx)) ? Qtrue : Qfalse;
+}
+
+/* ranges: a String of packed little-endian uint64 [start, end) byte pairs. */
+static VALUE r_upload_split(VALUE self, VALUE ctx, VALUE ranges) {
+    StringValue(ranges);
+    long bytes = RSTRING_LEN(ranges);
+    if (bytes % 16) rb_raise(rb_eArgError, "split ranges must be uint64 pairs");
+    return INT2NUM(citron_upload_split(gpu(ctx), (const uint64_t *)RSTRING_PTR(ranges), (uint32_t)(bytes / 16)));
+}
+
+static VALUE r_sparse_page(VALUE self, VALUE ctx) {
+    uint64_t page = 0;
+    return citron_sparse_probe(gpu(ctx), &page) ? ULL2NUM(page) : Qnil;
+}
+
+static VALUE r_exchange_ranges(VALUE self, VALUE ctx, VALUE triples) {
+    StringValue(triples);
+    long bytes = RSTRING_LEN(triples);
+    if (bytes % 24) rb_raise(rb_eArgError, "expected two offsets and a size per range");
+    return INT2NUM(citron_exchange_ranges(gpu(ctx), (const uint64_t *)RSTRING_PTR(triples), (uint32_t)(bytes / 24)));
+}
+
+static VALUE r_exchange_ready(VALUE self, VALUE ctx) { return INT2NUM(citron_exchange_ready(gpu(ctx))); }
+
+static VALUE r_page_in_host(VALUE self, VALUE ctx, VALUE offset) {
+    return INT2NUM(citron_page_in_host(gpu(ctx), NUM2ULL(offset)));
+}
+
+static VALUE r_host_bytes(VALUE self, VALUE ctx) {
+    return ULL2NUM(citron_host_bytes(gpu(ctx)));
+}
+
+static VALUE r_vram(VALUE self, VALUE ctx) {
+    uint64_t v[3];
+    int budget = citron_vram(gpu(ctx), v);
+    return rb_ary_new_from_args(4, ULL2NUM(v[0]), ULL2NUM(v[1]), ULL2NUM(v[2]), budget ? Qtrue : Qfalse);
+}
+
 static VALUE r_upload(VALUE self, VALUE ctx) {
     return INT2NUM(citron_upload(gpu(ctx)));
+}
+
+static VALUE r_kv_buffer(VALUE self, VALUE ctx, VALUE bytes, VALUE stage) {
+    return INT2NUM(citron_kv_buffer(gpu(ctx), NUM2UINT(bytes), NUM2UINT(stage)));
 }
 
 static VALUE r_finish(VALUE self, VALUE ctx) {
@@ -313,6 +387,30 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
     return data;
 }
 
+static VALUE r_transfer_host_kv(VALUE self, VALUE ctx, VALUE offset, VALUE bytes, VALUE data) {
+    uint32_t n = NUM2UINT(bytes);
+    int upload = !NIL_P(data);
+    if (upload) {
+        Check_Type(data, T_STRING);
+        if (RSTRING_LEN(data) < n) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+    } else {
+        data = rb_str_new(NULL, n);
+    }
+    int status = citron_transfer_host_kv(gpu(ctx), NUM2UINT(offset), RSTRING_PTR(data), n, upload);
+    if (status) rb_raise(rb_eRuntimeError, "host KV checkpoint transfer failed (%d)", status);
+    return data;
+}
+
+// [device-local heap budget, VRAM other processes use] in bytes.
+static VALUE r_device_memory(VALUE self, VALUE gpu_index) {
+    uint64_t budget, used;
+    char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int status = citron_device_memory(NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index), &budget, &used, device_error);
+    if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return rb_ary_new_from_args(2, ULL2NUM(budget), ULL2NUM(used));
+}
+
 static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     citron_local_copies(gpu(ctx), citron_buffer_input(copies, sizeof(VkBufferCopy) * NUM2UINT(count)), NUM2UINT(count));
     return Qnil;
@@ -335,6 +433,16 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    rb_define_singleton_method(mod, "vram", r_vram, 1);
+    rb_define_singleton_method(mod, "upload_split", r_upload_split, 2);
+    rb_define_singleton_method(mod, "sparse_page", r_sparse_page, 1);
+    rb_define_singleton_method(mod, "host_bytes", r_host_bytes, 1);
+    rb_define_singleton_method(mod, "exchange_ranges", r_exchange_ranges, 2);
+    rb_define_singleton_method(mod, "exchange_ready", r_exchange_ready, 1);
+    rb_define_singleton_method(mod, "page_in_host", r_page_in_host, 2);
+    rb_define_singleton_method(mod, "upload_placed", r_upload_placed, 2);
+    rb_define_singleton_method(mod, "local_in_host", r_local_in_host, 1);
+    rb_define_singleton_method(mod, "kv_buffer", r_kv_buffer, 3);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
@@ -356,5 +464,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
+    rb_define_singleton_method(mod, "transfer_host_kv", r_transfer_host_kv, 4);
+    rb_define_singleton_method(mod, "device_memory", r_device_memory, 1);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
 }

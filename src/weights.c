@@ -1,8 +1,14 @@
 #include <stdint.h>
 #include <omp.h>
 #include <string.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include "weights.h"
 
 // Store 32 blocks of 32 weights as sixteen planes of packed FP16 pairs.
@@ -19,11 +25,105 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
 }
 
 // File-backed embedding rows share the OS page cache with the model loader.
+#ifdef _WIN32
+/* Windows: a read-only view of the file. The view keeps the file open, so the
+   mapping handle is closed at once and Ruby may close the descriptor. */
+void *citron_map_weights(int fd, size_t bytes) {
+    HANDLE file = (HANDLE)_get_osfhandle(fd);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!mapping) return NULL;
+    void *base = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, bytes);
+    CloseHandle(mapping);
+    return base;
+}
+void citron_prefetch_wait(void);
+void citron_unmap_weights(void *base, size_t bytes) { (void)bytes; citron_prefetch_wait(); UnmapViewOfFile(base); }
+static size_t citron_page_size(void) { SYSTEM_INFO info; GetSystemInfo(&info); return info.dwPageSize; }
+static void citron_will_need(void *page, size_t length) {
+    WIN32_MEMORY_RANGE_ENTRY range = {page, length};
+    PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+}
+#else
 void *citron_map_weights(int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     return base == MAP_FAILED ? NULL : base;
 }
-void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+void citron_prefetch_wait(void);
+void citron_unmap_weights(void *base, size_t bytes) { citron_prefetch_wait(); munmap(base, bytes); }
+static size_t citron_page_size(void) { return (size_t)getpagesize(); }
+static void citron_will_need(void *page, size_t length) { madvise(page, length, MADV_WILLNEED); }
+#endif
+
+/* N-gram rows ahead of the GPU (after horrified-dev/citron 4c757bb, with a Windows path). Every prompt token reads
+   16 rows of the n-gram table in the second model file (about 22 GB), which seldom stays in the page cache. While
+   the GPU works on one prompt batch, a background thread asks the OS for the pages of the next batch's rows, so
+   the gather that follows finds them in memory. The request is advisory: rows that did not arrive are read by the
+   gather as before. */
+typedef struct { const uint8_t *table; size_t stride; uint32_t *ids; int count; } CitronAhead;
+
+static int citron_cmp_u32(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void citron_prefetch_now(CitronAhead *a) {
+    size_t page = citron_page_size();
+    qsort(a->ids, (size_t)a->count, sizeof(uint32_t), citron_cmp_u32);
+    uintptr_t start = 0, end = 0;
+    for (int i = 0; i < a->count; ++i) {
+        uintptr_t row = (uintptr_t)(a->table + (size_t)a->ids[i] * a->stride);
+        uintptr_t first = row - row % page, last = row + a->stride;
+        if (end && first <= end + page) { if (last > end) end = last; continue; }
+        if (end) citron_will_need((void *)start, end - start);
+        start = first; end = last;
+    }
+    if (end) citron_will_need((void *)start, end - start);
+}
+
+#ifdef _WIN32
+static HANDLE citron_ahead_thread;
+static DWORD WINAPI citron_ahead_main(LPVOID arg) { citron_prefetch_now(arg); return 0; }
+#else
+#include <pthread.h>
+static pthread_t citron_ahead_thread;
+static int citron_ahead_running;
+static void *citron_ahead_main(void *arg) { citron_prefetch_now(arg); return NULL; }
+#endif
+static CitronAhead citron_ahead;
+
+void citron_prefetch_wait(void) {
+#ifdef _WIN32
+    if (!citron_ahead_thread) return;
+    WaitForSingleObject(citron_ahead_thread, INFINITE);
+    CloseHandle(citron_ahead_thread);
+    citron_ahead_thread = NULL;
+#else
+    if (!citron_ahead_running) return;
+    pthread_join(citron_ahead_thread, NULL);
+    citron_ahead_running = 0;
+#endif
+    free(citron_ahead.ids);
+    citron_ahead.ids = NULL;
+}
+
+int citron_prefetch_rows(const uint8_t *table, int type, int cols, uint32_t rows, const uint32_t *ids, int count) {
+    for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
+    citron_prefetch_wait();
+    if (count <= 0) return 0;
+    uint32_t *copy = malloc((size_t)count * sizeof(*copy));
+    if (!copy) return 0;
+    memcpy(copy, ids, (size_t)count * sizeof(*copy));
+    citron_ahead = (CitronAhead){table, ggml_row_size(type, cols), copy, count};
+#ifdef _WIN32
+    citron_ahead_thread = CreateThread(NULL, 0, citron_ahead_main, &citron_ahead, 0, NULL);
+    if (!citron_ahead_thread) { free(copy); citron_ahead.ids = NULL; }
+#else
+    if (pthread_create(&citron_ahead_thread, NULL, citron_ahead_main, &citron_ahead)) { free(copy); citron_ahead.ids = NULL; }
+    else citron_ahead_running = 1;
+#endif
+    return 0;
+}
 
 int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
                    const uint32_t *ids, int count, int copies, float *out, int prefetch) {
@@ -33,11 +133,11 @@ int citron_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,
     for (int i = 0; i < count; ++i) if (ids[i] >= rows) return -1;
     if (prefetch && count > 1) {
         // Let independent file reads overlap before consuming a speculative block.
-        size_t page_size = (size_t)getpagesize();
+        size_t page_size = citron_page_size();
         for (int i = 0; i < count; ++i) {
             uintptr_t row = (uintptr_t)(table + ids[i] * stride);
             uintptr_t page = row - row % page_size;
-            madvise((void *)page, row - page + stride, MADV_WILLNEED);
+            citron_will_need((void *)page, row - page + stride);
         }
     }
     int threads = omp_get_max_threads();

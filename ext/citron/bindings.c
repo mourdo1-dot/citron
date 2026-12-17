@@ -2,7 +2,12 @@
 #include "weights.h"
 #include <string.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 typedef struct {
     VALUE owner;
@@ -104,13 +109,37 @@ static VALUE buffer_write(VALUE self, VALUE offset, VALUE length, VALUE input) {
     return input;
 }
 
+#ifdef _WIN32
+// MinGW has no pread/pwrite and Ruby 4.0's headers no longer map them to rb_w32_pread: read and write at an
+// offset through the file's handle, as pread/pwrite do (the file position is not used).
+static int64_t citron_pio(int fd, char *p, size_t size, int64_t pos, int restore) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    OVERLAPPED at = {0};
+    at.Offset = (DWORD)(uint64_t)pos;
+    at.OffsetHigh = (DWORD)((uint64_t)pos >> 32);
+    DWORD n = 0;
+    BOOL ok = restore ? ReadFile(h, p, (DWORD)size, &n, &at) : WriteFile(h, p, (DWORD)size, &n, &at);
+    if (!ok) {
+        if (restore && GetLastError() == ERROR_HANDLE_EOF) return 0;
+        errno = EIO;
+        return -1;
+    }
+    return n;
+}
+#undef pread
+#undef pwrite
+#define pread(fd, p, size, pos) citron_pio(fd, (char *)(p), size, pos, 1)
+#define pwrite(fd, p, size, pos) citron_pio(fd, (char *)(p), size, pos, 0)
+#endif
+
 // Both Metal's shared arena and Vulkan's mapped staging buffer are CPU accessible.
 void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore) {
     if (pos < 0 || left > (size_t)(INT64_MAX - pos))
         rb_raise(rb_eRangeError, "invalid session file range");
     while (left) {
         size_t size = left < (8 << 20) ? left : (8 << 20);
-        ssize_t n = restore ? pread(fd, p, size, pos) : pwrite(fd, p, size, pos);
+        int64_t n = restore ? pread(fd, p, size, pos) : pwrite(fd, p, size, pos);
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0)
