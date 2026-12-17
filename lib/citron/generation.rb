@@ -90,6 +90,8 @@ module Citron
       top_k = sampling.top_k
       rng = Random.new(seed)
       graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      placement = Compute::Placement.new(graphs, extra_bytes: graphs.map { |g| g.kv_stage_words.to_i }.max.to_i * 4)
+      graphs.each { |g| g.placement = placement }
       phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }
@@ -194,6 +196,7 @@ module Citron
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
+      Graph.extra_vram['DFlash2 drafter'] = graph.vram_bytes
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|

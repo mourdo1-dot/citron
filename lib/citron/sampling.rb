@@ -3,6 +3,7 @@ module Citron
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
+    MAX_TOP_K = 64
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
@@ -69,7 +70,9 @@ module Citron
     end
 
     def target(row)
-      ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+      pairs = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a
+      pairs = pairs.sort_by { |_, logit| -logit }.first(@top_k) if pairs.size > @top_k
+      ids, logits = pairs.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 
@@ -83,9 +86,19 @@ module Citron
       Sampling.draw(target(row),rng)
     end
 
+    # PolyStrata's "effort at the end": the history keeps the default header, and low/xhigh add a short system turn
+    # just before the reply (off closes the thinking there), so switching levels or OpenCode's thinking-off summary
+    # reuses the cached conversation instead of reading it again. CITRON_EFFORT_END=0 restores the header form.
+    EFFORT_TURN = {'low' => 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the ' \
+                            'conclusion without unnecessary elaboration.',
+                   'xhigh' => 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key ' \
+                              'assumptions, consider plausible alternatives, and prioritize correctness, consistency, and ' \
+                              'clarity in the final answer.'}.freeze
+
     def format_prompt(text)
       return text unless @reasoning
-      header = "<|im_start|>system\nReasoning effort is set to #{@reasoning}."
+      effort_end = text.start_with?('<|im_start|>') && ENV['CITRON_EFFORT_END'] != '0'
+      header = "<|im_start|>system\nReasoning effort is set to #{effort_end ? DEFAULT_EFFORT : @reasoning}."
       if text.start_with?('<|im_start|>')
         # Keep user/system turns and any tool descriptions in the effort header.
         previous = /\A<\|im_start\|>system\nReasoning effort is set to (?:off|low|high|xhigh)\.(?=\n\n|<\|im_end\|>)/
@@ -96,6 +109,7 @@ module Citron
       else
         text = header + "<|im_end|>\n<|im_start|>user\n" + text + "<|im_end|>\n"
       end
+      text += "<|im_start|>system\n#{EFFORT_TURN[@reasoning]}<|im_end|>\n" if effort_end && EFFORT_TURN.key?(@reasoning)
       text + "<|im_start|>assistant\n<think>" + (@reasoning == 'off' ? '</think>' : '')
     end
   end
