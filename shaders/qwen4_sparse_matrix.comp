@@ -2,6 +2,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -93,8 +94,8 @@ void main() {
             // Apply the per-position scale before the matrix product. A wave
             // broadcasts its 16 scale values from the lanes owning each row.
             [[unroll]] for(uint i=0;i<WMMA_AB_LEN;i++) {
-                float scale=subgroupBroadcast(vs[group],i);
-                if(WMMA_GFX12!=0u) scale=lane<16 ? scale : subgroupBroadcast(vs[group],i+8);
+                // Read the chosen active lane with one wave shuffle on GFX12.
+                float scale=WMMA_GFX12!=0u ? subgroupShuffle(vs[group],WMMA_AB_K(i,lane)) : subgroupBroadcast(vs[group],i);
                 a[i]=float16_t(prob[min(col,7)][WMMA_AB_K(i,lane)]*(scale*up));
             }
             [[unroll]] for(uint j=0;j<2;j++) {
