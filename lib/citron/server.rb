@@ -69,6 +69,40 @@ module Citron
 end
 
 module Citron
+  # The server may prefill one request in multiple checkpoint segments.
+  # Do not release cache that a later segment of the same request will need.
+  module ServerPromptResidency
+    KEY = :citron_server_prompt_residency_end
+
+    module Request
+      def generate(ids, ...)
+        old = Thread.current[KEY]
+        Thread.current[KEY] = ids.size
+        super
+      ensure
+        Thread.current[KEY] = old
+      end
+    end
+
+    module Window
+      def reach(tokens, prompt: false)
+        finish = Thread.current[KEY] if prompt
+        return super(tokens, prompt: prompt) unless finish
+        if finish > @resident
+          # Let normal lookahead grow the window without shrinking it first.
+          @short = 0
+          super(tokens, prompt: false)
+        else
+          super([tokens, finish].max, prompt: true)
+        end
+      end
+    end
+  end
+  PromptCache.prepend(ServerPromptResidency::Request)
+  ExpertFollowing::ContextResidency.prepend(ServerPromptResidency::Window)
+end
+
+module Citron
   class Server
     # Prepare the exact graph the first request would use. No dummy prompt,
     # generation, cache eviction or change to the session file fingerprint.
