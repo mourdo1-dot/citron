@@ -16,6 +16,12 @@ task native: :submodule do
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
+  if Gem.win_platform?
+    # Link the extension DLL against Ruby's import library (libx64-ucrt-ruby*.dll.a).
+    lib = File.join(RbConfig::CONFIG.fetch('libdir'), RbConfig::CONFIG.fetch('LIBRUBY'))
+    options << "-DRUBY_LIBRARY=#{lib}"
+    options << '-GNinja' unless ENV.key?('CMAKE_GENERATOR')
+  end
   sh 'cmake', '-S', 'ext/citron', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",

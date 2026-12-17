@@ -23,8 +23,19 @@ set_target_properties(citron_native PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(citron_native PRIVATE "${root}/src" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
 target_link_libraries(citron_native PRIVATE mtmd llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
+# Windows: a DLL must resolve Ruby's symbols at link time (Linux leaves them to the interpreter).
+if(WIN32)
+    if(NOT RUBY_LIBRARY)
+        message(FATAL_ERROR "RUBY_LIBRARY (the Ruby import library) is required on Windows")
+    endif()
+    target_link_libraries(citron_native PRIVATE "${RUBY_LIBRARY}")
+endif()
 set_target_properties(citron_native PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(citron_native PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
+if(WIN32)
+    # citron_device_memory reads the GPU adapter memory performance counter.
+    target_link_libraries(citron_native PRIVATE pdh)
 endif()

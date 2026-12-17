@@ -2,10 +2,13 @@
 require 'optparse'
 
 require_relative '../lib/citron/sampling'
+require_relative '../lib/citron/log_tee'
+Citron::LogTee.install(ENV['CITRON_LOG'])
 
 model = nil
 limit = nil
 context_size = 262_144
+prefill_batch = nil
 gpu_index = nil
 listen = false
 server_options = {}
@@ -35,7 +38,7 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--model PATH', 'Target GGUF (first shard, required)') { |path| model = path }
   opts.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |n| context_size = n }
-  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)') do |index|
+  opts.on('--gpu INDEX', Integer, 'Vulkan GPU index (default: first RDNA3 or RDNA4 Radeon)') do |index|
     raise OptionParser::InvalidArgument, 'GPU index must be nonnegative' if index.negative?
     gpu_index = index
   end
@@ -44,6 +47,7 @@ parser = OptionParser.new do |opts|
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.separator ''
   opts.separator 'Generation settings (request defaults with --listen)'
+  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic; 512 keeps 128K within 16 GB)') { |v| prefill_batch = v }
   opts.on('--max-output-tokens N', Integer, 'Output token cap (default remaining context)') { |n| limit = n }
   opts.on('--seed N', Integer, 'Sampling seed (default 1, or 42 with --draft; random per request with --listen)') { |v| request_defaults[:seed] = v }
   opts.on('--reasoning LEVEL', Citron::Sampling::EFFORTS, "Qwen4 effort: off, low, high, xhigh (default #{Citron::Sampling::DEFAULT_EFFORT})") { |v| request_defaults[:reasoning] = v }
@@ -60,14 +64,19 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
   end
+  opts.on('--alias NAME', 'Model name served and accepted in requests (default: GGUF general.name)') { |v| server_options[:alias_name] = v }
+  opts.on('--cache-file FILE', 'Keep the cached sessions in FILE between runs (default: off)') { |v| server_options[:cache_file] = v }
   opts.on('--cache-storage MODE', %w[file ram], 'Prompt cache storage: file or ram (default ram)') do |v|
     server_options[:cache_storage] = v.to_sym
   end
-  opts.on('--cache-size MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
+  # --cache-ram is the old name of --cache-size; the launchers on this PC still pass it.
+  opts.on('--cache-size MIB', '--cache-ram MIB', Integer, 'Prompt cache budget in MiB (default 8192)') do |v|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
   opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
+  # strata-vision was replaced by upstream's mmproj encoder; launchers that still pass this keep working.
+  opts.on('--vision-exe PATH', '(ignored: images are read in-process from --mmproj)') { warn '[citron] --vision-exe is ignored: images are read in-process from --mmproj' }
   opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
     raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)
     server_options[:mmproj] = file
@@ -75,7 +84,6 @@ parser = OptionParser.new do |opts|
 
   opts.separator ''
   opts.separator 'Stdin generation options'
-  opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
   opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
   opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
   opts.on('--[no-]dflash2-adaptive', 'Adaptive verification (default on for greedy, off for sampling)') { |v| generation_options[:dflash2_adaptive] = v }
@@ -96,14 +104,16 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
-      %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
+    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, prefill_batch: prefill_batch, **request_defaults, **server_options) do |server|
+      %w[INT TERM].each { |signal| trap(signal) { server.shutdown } rescue ArgumentError }
     end
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
+    require_relative '../lib/citron/console'
+    Citron::Console.utf8_stdout
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
-                           draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
+                           draft: draft, looped: looped, langfix: langfix, prefill_batch: prefill_batch, **request_defaults, **generation_options)
   end
 rescue Interrupt
   exit 130
