@@ -4,8 +4,9 @@
 
 typedef struct Context {
     Compute *gpu;
-    struct Context *parent;
-    unsigned references;
+    struct Context *parent, *root;
+    unsigned references, running;
+    int disk_busy;
 } Context;
 
 /* The underlying Vulkan device outlives each graph that borrows it, even
@@ -36,9 +37,19 @@ static Context **handle(VALUE value) {
     return ptr;
 }
 
-static Context *context(VALUE value) {
+static Context *root_context(Context *ctx) {
+    return ctx->root;
+}
+
+static Context *live_context(VALUE value) {
     Context *ctx = *handle(value);
     if (!ctx) rb_raise(rb_eIOError, "Vulkan context is closed");
+    return ctx;
+}
+
+static Context *context(VALUE value) {
+    Context *ctx = live_context(value);
+    if (root_context(ctx)->disk_busy) rb_raise(rb_eIOError, "Vulkan context busy");
     return ctx;
 }
 
@@ -55,6 +66,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
     VALUE result = TypedData_Make_Struct(context_class, Context *, &context_type, slot);
     Context *ctx = *slot = ZALLOC(Context);
     ctx->references = 1;
+    ctx->root = ancestor ? ancestor->root : ctx;
     char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citron_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
@@ -75,8 +87,9 @@ static void invalidate_mapping(VALUE ctx) {
 }
 
 static VALUE close_context(VALUE self, VALUE ctx) {
-    invalidate_mapping(ctx);
     Context **ptr = handle(ctx);
+    if (*ptr && root_context(context(ctx))->running) rb_raise(rb_eIOError, "Vulkan context busy");
+    invalidate_mapping(ctx);
     release_context(*ptr);
     *ptr = NULL;
     return Qnil;
@@ -87,6 +100,7 @@ static VALUE mapped(VALUE self, VALUE ctx) {
     VALUE result = rb_ivar_get(ctx, mapping_id);
     if (NIL_P(result)) {
         result = citron_buffer(citron_mapped(c), citron_mapped_bytes(c), ctx, 0);
+        citron_buffer_guard(result, &root_context(context(ctx))->disk_busy);
         rb_ivar_set(ctx, mapping_id, result);
     }
     return result;
@@ -95,8 +109,10 @@ static VALUE mapped(VALUE self, VALUE ctx) {
 static VALUE compact(VALUE self, VALUE ctx, VALUE ranges, VALUE count) {
     uint32_t n = NUM2UINT(count);
     const uint64_t *spans = citron_buffer_input(ranges, 2 * sizeof(uint64_t) * n);
+    Context *owner = context(ctx);
+    if (root_context(owner)->running) rb_raise(rb_eIOError, "Vulkan context busy");
     invalidate_mapping(ctx);
-    return INT2NUM(citron_compact_staging(gpu(ctx), spans, n));
+    return INT2NUM(citron_compact_staging(owner->gpu, spans, n));
 }
 
 static VALUE transfer(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
@@ -107,8 +123,15 @@ static VALUE transfer(VALUE self, VALUE ctx, VALUE offset, VALUE bytes) {
     return citron_buffer_slice(mapped(self, ctx), (char *)p - (char *)citron_mapped(c), n);
 }
 
-static void chain(VALUE array, Compute **out, unsigned n) {
-    for (unsigned i = 0; i < n; ++i) out[i] = gpu(rb_ary_entry(array, i));
+static Context *chain(VALUE array, Compute **out, unsigned n) {
+    Context *root = NULL;
+    for (unsigned i = 0; i < n; ++i) {
+        Context *ctx = context(rb_ary_entry(array, i));
+        if (root && root != ctx->root) rb_raise(rb_eArgError, "Vulkan chain crosses devices");
+        root = ctx->root;
+        out[i] = ctx->gpu;
+    }
+    return root;
 }
 
 static unsigned chain_count(VALUE array, VALUE count) {
@@ -141,26 +164,56 @@ static void *target_without_gvl(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    struct gpu_run *run;
+    Context *root;
+    void *(*worker)(void *);
+} CheckedRun;
+
+static VALUE run_unlocked(VALUE arg) {
+    CheckedRun *job = (void *)arg;
+    rb_thread_call_without_gvl(job->worker, job->run, NULL, NULL);
+    return Qnil;
+}
+
+static VALUE run_complete(VALUE arg) {
+    CheckedRun *job = (void *)arg;
+    --job->root->running;
+    return Qnil;
+}
+
+static int checked_run(struct gpu_run *run, Context *root, void *(*worker)(void *)) {
+    if (!root) { worker(run); return run->status; }
+    CheckedRun job = {run, root, worker};
+    ++root->running;
+    rb_ensure(run_unlocked, (VALUE)&job, run_complete, (VALUE)&job);
+    return run->status;
+}
+
 static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
     unsigned n = chain_count(array, count);
+    int which = NUM2INT(mode);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
-    chain(array, items, n);
-    struct gpu_run r = {items, n, 0, 0, 0, NUM2INT(mode), 0, 0};
-    rb_thread_call_without_gvl(chain_without_gvl, &r, NULL, NULL);
+    Context *root = chain(array, items, n);
+    struct gpu_run r = {items, n, 0, 0, 0, which, 0, 0};
+    int status = checked_run(&r, root, chain_without_gvl);
+    RB_GC_GUARD(array);
     RB_ALLOCV_END(storage);
-    return INT2NUM(r.status);
+    return INT2NUM(status);
 }
 
 static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
     unsigned n = chain_count(array, count);
+    struct gpu_run r = {NULL, n, NUM2INT(head), NUM2INT(restore), NUM2INT(checkpoint), 0, NUM2UINT(mode), 0};
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
-    chain(array, items, n);
-    struct gpu_run r = {items, n, NUM2INT(head), NUM2INT(restore), NUM2INT(checkpoint), 0, NUM2UINT(mode), 0};
-    rb_thread_call_without_gvl(target_without_gvl, &r, NULL, NULL);
+    Context *root = chain(array, items, n);
+    r.items = items;
+    int status = checked_run(&r, root, target_without_gvl);
+    RB_GC_GUARD(array);
     RB_ALLOCV_END(storage);
-    return INT2NUM(r.status);
+    return INT2NUM(status);
 }
 
 static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE shared_mask) {
@@ -169,7 +222,8 @@ static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE 
 }
 
 static VALUE r_device_name(VALUE self, VALUE ctx) {
-    return rb_str_new_cstr(citron_device_name(gpu(ctx)));
+    // Immutable device metadata remains available to /v1/status during disk I/O.
+    return rb_str_new_cstr(citron_device_name(live_context(ctx)->gpu));
 }
 
 static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
@@ -220,7 +274,8 @@ static VALUE r_host_bytes(VALUE self, VALUE ctx) {
 
 static VALUE r_vram(VALUE self, VALUE ctx) {
     uint64_t v[3];
-    int budget = citron_vram(gpu(ctx), v);
+    // Physical-device telemetry does not inspect or change the guarded staging arena.
+    int budget = citron_vram(live_context(ctx)->gpu, v);
     return rb_ary_new_from_args(4, ULL2NUM(v[0]), ULL2NUM(v[1]), ULL2NUM(v[2]), budget ? Qtrue : Qfalse);
 }
 
@@ -350,11 +405,49 @@ static VALUE r_last_ticks(VALUE self, VALUE ctx, VALUE ticks, VALUE capacity) {
     return INT2NUM(citron_last_ticks(gpu(ctx), citron_buffer_output(ticks, 2 * sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
 }
 
+typedef struct {
+    Context *root;
+    Compute *gpu;
+    intptr_t file;
+    int fd, upload;
+    uint32_t start, host, step, len;
+    int64_t pos;
+    char *mapped;
+    VALUE data;
+} KVTransfer;
+
+static VALUE transfer_kv_loop(VALUE arg) {
+    KVTransfer *t = (void *)arg;
+    for (uint32_t i = 0; i < t->len;) {
+        uint32_t n = t->len - i < t->step ? t->len - i : t->step;
+        if (t->upload) {
+            if (t->file != -1) citron_transfer_file_unlocked(t->file, t->pos+i, t->mapped, n, 1);
+            else if (t->fd >= 0) citron_transfer_file(t->fd, t->pos+i, t->mapped, n, 1);
+            else memcpy(t->mapped, RSTRING_PTR(t->data)+i, n);
+        }
+        int status = citron_transfer_kv(t->gpu, t->start+i, t->host, n, t->upload);
+        if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
+        if (!t->upload) {
+            if (t->file != -1) citron_transfer_file_unlocked(t->file, t->pos+i, t->mapped, n, 0);
+            else if (t->fd >= 0) citron_transfer_file(t->fd, t->pos+i, t->mapped, n, 0);
+            else memcpy(RSTRING_PTR(t->data)+i, t->mapped, n);
+        }
+        i += n;
+    }
+    return t->data;
+}
+
+static VALUE transfer_kv_release(VALUE arg) {
+    KVTransfer *t = (void *)arg;
+    t->root->disk_busy = 0;
+    citron_close_transfer_file(t->file);
+    return Qnil;
+}
+
 // An upload may restore a shorter common prefix from a parked session.
 // Stream each layer through the same bounded staging range for RAM and file caches.
 static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, VALUE chunk, VALUE bytes,
                            VALUE data, VALUE position, VALUE restore) {
-    Compute *c = gpu(ctx);
     uint32_t start = NUM2UINT(offset), host = NUM2UINT(scratch), step = NUM2UINT(chunk), len = NUM2UINT(bytes);
     int upload = RTEST(restore), fd = -1;
     int64_t pos = 0;
@@ -368,23 +461,21 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
     } else {
         data = rb_str_new(NULL, len);
     }
+    Context *owner = context(ctx), *root = root_context(owner);
+    Compute *c = owner->gpu;
+    if (root->running) rb_raise(rb_eIOError, "Vulkan context busy");
     char *mapped = citron_transfer_address(c, host, step);
     if (!mapped || !step || start > UINT32_MAX - len) rb_raise(rb_eRangeError, "invalid KV transfer range");
-    for (uint32_t i = 0; i < len;) {
-        uint32_t n = len - i < step ? len - i : step;
-        if (upload) {
-            if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 1);
-            else memcpy(mapped, RSTRING_PTR(data)+i, n);
-        }
-        int status = citron_transfer_kv(c, start+i, host, n, upload);
-        if (status) rb_raise(rb_eRuntimeError, "KV checkpoint transfer failed (%d)", status);
-        if (!upload) {
-            if (fd >= 0) citron_transfer_file(fd, pos+i, mapped, n, 0);
-            else memcpy(RSTRING_PTR(data)+i, mapped, n);
-        }
-        i += n;
-    }
-    return data;
+    intptr_t file = fd >= 0 && len ? citron_open_transfer_file(fd, upload) : -1;
+#ifndef _WIN32
+    if (fd >= 0 && len && file == -1) rb_sys_fail("opening session KV transfer");
+#endif
+    KVTransfer transfer = {root, c, file, fd, upload, start, host, step, len, pos, mapped, data};
+    if (file == -1) return transfer_kv_loop((VALUE)&transfer);
+    root->disk_busy = 1;
+    VALUE result = rb_ensure(transfer_kv_loop, (VALUE)&transfer, transfer_kv_release, (VALUE)&transfer);
+    RB_GC_GUARD(ctx);
+    return result;
 }
 
 static VALUE r_transfer_host_kv(VALUE self, VALUE ctx, VALUE offset, VALUE bytes, VALUE data) {
