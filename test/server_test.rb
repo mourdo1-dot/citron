@@ -22,6 +22,8 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@seed, 1)
     @server.instance_variable_set(:@sampling_options, {})
     @server.instance_variable_set(:@slot, Mutex.new)
+    @server.instance_variable_set(:@live, {busy: false, phase: 'idle'})
+    @server.instance_variable_set(:@live_lock, Mutex.new)
     @server.instance_variable_set(:@specials, [])
     @cache = Struct.new(:cached_tokens).new(0)
     @cache.define_singleton_method(:generate) { }
@@ -54,20 +56,26 @@ class ServerTest < Minitest::Test
 
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
+    # A default thinking response must finish its thinking and answer. A
+    # fixture ending mid-thought exercises the separate continuation path.
+    @server.instance_variable_set(:@end_thinking, 1)
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
     @server.instance_variable_set(:@seed, 23)
     @server.instance_variable_set(:@max_output_tokens, 12)
     messages = [{role: 'user', content: 'Hi'}]
     overrides = {chat_template_kwargs: {enable_thinking: false}, temperature: 0, seed: 0, max_tokens: 24}
     [overrides, {}].each do |params|
-      status, body = request({messages: messages}.merge(params), pieces: ['hello']) do |sampling, seed, limit|
+      pieces = params.empty? ? ['hello', '</think>', 'answer'] : ['hello']
+      status, body = request({messages: messages}.merge(params), pieces: pieces) do |sampling, seed, limit|
         expected = params.empty? ? [0.6, 0.95, 23, 12] : [0.0, 0.80, 0, 24]
         assert_equal expected, [sampling.temperature, sampling.top_p, seed, limit]
         assert_equal 0.1, sampling.min_p
       end
       assert_equal 200, status
       field = params.empty? ? 'reasoning_content' : 'content'
-      assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'message', field)
+      message = JSON.parse(body).dig('choices', 0, 'message')
+      assert_equal 'hello', message[field]
+      assert_equal 'answer', message['content'] if params.empty?
     end
   end
 

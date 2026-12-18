@@ -228,13 +228,27 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
-  def test_automatic_restore_and_model_graph_change
+  def test_short_unkeyed_switch_rewinds_without_parking
     with_cache do |cache|
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
-      assert_equal 3,warm(cache,[1,2,3,9])
+      assert_empty cache.instance_variable_get(:@parked)
+      assert_equal 0,warm(cache,[1,2,3,9])
+    end
+  end
+
+  def test_keyed_restore_and_model_graph_change
+    with_cache do |cache|
+      assert_equal 0,warm(cache,[1,2,3,4],'A')
+      assert_equal 0,warm(cache,[5,6,7,8],'B')
+      assert_equal 3,warm(cache,[1,2,3,9],'A')
+      target = cache.instance_variable_get(:@target)
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
-      assert_equal 3,warm(cache,[1,2,3,4])
+      assert_equal 3,warm(cache,[1,2,3,4],'A')
+      assert_same target,cache.instance_variable_get(:@target), 'sampling-only change should keep the device graph'
+      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4,presence_penalty:0.6)
+      assert_equal 3,warm(cache,[1,2,3,4],'A')
+      refute_same target,cache.instance_variable_get(:@target), 'physical graph change must rebuild the device graph'
     end
   end
 
