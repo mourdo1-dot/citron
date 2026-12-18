@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'tmpdir'
 require_relative '../lib/citron/graph'
 require_relative '../lib/citron/images'
