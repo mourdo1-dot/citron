@@ -15,7 +15,7 @@ prompt_sel = ranked+1+2*tiles256
 prompt_last = prompt_sel+keep+1
 vk.open((prompt_last+1)*4, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
   name = vk.device_name(ctx).to_s
-  abort "expected RX 7900 XTX, found #{name}" unless name.match?(/7900 XTX|GFX1[12]/)
+  abort "expected an RDNA3/RDNA4 Radeon, found #{name}" unless name.match?(/7900 XTX|9060 XT|GFX1[12]/i)
   puts name
   code = File.binread(File.expand_path('../build/qwen4_cutoff.spv', __dir__))
   vk.check(vk.add_kernel(ctx, code, code.bytesize))
@@ -195,7 +195,8 @@ end
   pos = norm + 128
   state = pos + count
   pooled = state + 512
-  stride = pooled + (last_pos / 4 + 1) * 64
+  rope = pooled + (last_pos / 4 + 1) * 64
+  stride = rope + count * 6
   vk.open(stride*8, File.expand_path('../build/decode_qwen4.spv', __dir__)) do |ctx,arena|
     code = File.binread(File.expand_path('../build/qwen4_pool_prompt.spv', __dir__))
     vk.check(vk.add_kernel(ctx,code,code.bytesize))
@@ -203,17 +204,20 @@ end
       keys => Array.new(count*128) { rng.rand-0.5 }.pack('e*'),
       norm => Array.new(128) { rng.rand*1.5 }.pack('e*'),
       pos => (start..last_pos).to_a.pack('L*'),
-      state => Array.new(512) { rng.rand-0.5 }.pack('e*')
+      state => Array.new(512) { rng.rand-0.5 }.pack('e*'),
+      # Per token, as RotaryPositions#words lays text out: its (t,h,w), then
+      # the first member of the pool it ends. Both paths read the second half.
+      rope => (start..last_pos).flat_map { |p| [p]*3 + [p % 4 == 3 ? p-3 : p]*3 }.pack('L*')
     }
     data.each do |addr,bytes|
       [addr,addr+stride].each { |offset| arena[offset*4,bytes.size] = bytes }
     end
     eps, freq = [1e-6,1_000_000.0].pack('e2').unpack('L2')
     count.times do |i|
-      params = [29,keys+i*128,state,pooled,pos+i,norm,eps,64,freq]
+      params = [29,keys+i*128,state,pooled,pos+i,norm,eps,64,freq,0,rope+i*6+3]
       vk.record(ctx,0,params.pack('L*').ljust(64,"\0"),1)
     end
-    params = [keys+stride,state+stride,pooled+stride,pos+stride,norm+stride,eps,64,freq,count]
+    params = [keys+stride,state+stride,pooled+stride,pos+stride,norm+stride,eps,64,freq,count,rope+stride+3]
     vk.record(ctx,1,params.pack('L*').ljust(64,"\0"),count/4)
     vk.check(vk.finish(ctx))
     vk.check(vk.run(ctx))
