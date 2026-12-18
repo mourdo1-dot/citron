@@ -306,6 +306,7 @@ module Citron
       @name = model_id || alias_name || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       raise ArgumentError, 'model id must not be empty' if @name.to_s.empty?
       @draft, @gpu_index = draft, gpu_index
+      raise ArgumentError, "--slot-save-path requires RAM cache storage" if slot_save_path && cache_storage != :ram
       @slot_save_path = slot_save_path && File.expand_path(slot_save_path)
       @vocab = Vocab.open(path)
       @token_fragments = Chat::TokenFragments.new(@vocab) unless ENV['CITRON_TOKEN_FRAGMENTS'] == '0'
@@ -381,6 +382,9 @@ module Citron
     end
 
     def http(host, port, ui)
+      unless !@slot_save_path || %w[127.0.0.1 localhost ::1].include?(host)
+        raise ArgumentError, "--slot-save-path requires a loopback listener"
+      end
       # From upstream PR #8: WEBrick listens through Socket.tcp_server_sockets, which sets SO_REUSEADDR. On Windows
       # that lets Citron bind a port another program already serves, and the other program keeps getting the
       # requests (a leftover test server answered a whole comparison run on 8099 that way). TCPServer.new fails with

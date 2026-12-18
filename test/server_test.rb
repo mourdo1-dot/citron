@@ -195,6 +195,13 @@ class ServerTest < Minitest::Test
     assert_equal 404,status
   end
 
+  def test_slot_mutations_are_disabled_by_default
+    %w[/slots/0 /v1/load /v1/unload].each do |route|
+      status, = request({filename: 'x.session'}, route, query: {'action' => 'save'})
+      assert_equal 404, status
+    end
+  end
+
   def test_slot_protocol_uses_llama_count_fields
     Dir.mktmpdir do |dir|
       @server.instance_variable_set(:@slot_save_path, dir)

@@ -40,15 +40,16 @@ class SlotE2ETest < Minitest::Test
       @kv.slice!(position..)
     end
 
-    def prefill(ids)
+    def prefill(ids, ahead: [])
       n = position
       @tokens.concat(ids)
       ids.size.times { |i| @kv << [n + i].pack('s<') }
       yield n, ids.size
     end
 
-    def transfer_kv(n, data = nil)
-      @kv = data ? data.flat_map { |chunk| chunk.scan(/../) } : Array.new(n) { 'kv' }
+    def transfer_kv(n, data = nil, stored_tokens = nil)
+      raise 'unexpected KV transfer direction' unless data && stored_tokens == n
+      @kv = data.flat_map { |chunk| chunk.scan(/../m) }
     end
 
     def each_kv(tokens, from: 0)

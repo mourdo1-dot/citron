@@ -79,6 +79,13 @@ module Citron
     def restore(entries)
       @lock.synchronize do
         entries.each do |entry|
+          current = @by_index[entry[:index]]
+          next unless current
+          unless entry[:digest] && @by_digest[entry[:digest]].equal?(current)
+            raise ArgumentError, "image session conflicts with the current encoder cache; load it in a fresh Citron process"
+          end
+        end
+        entries.each do |entry|
           image = Image.new(entry[:index], entry[:embeddings],
                             entry[:positions].unpack('L*').each_slice(3).to_a, entry[:n_pos], entry[:count])
           @by_index[image.index] = image

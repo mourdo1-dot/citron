@@ -157,10 +157,17 @@ module Citron
     # only the KV added since the previous save. Rows are position-indexed:
     # entry rows start at `from/ratio` (integer division, matching kv_bytes).
     def each_kv(ctx, tokens, from: 0)
-      @kv_layout.each do |offset,stride,ratio|
+      @kv_layout.each do |offset,stride,ratio,host|
         first = from / ratio
         n = (tokens/ratio - first)*stride*4
-        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil,nil,false)
+        start = (offset + first*stride)*4
+        yield(if n.zero?
+          "".b
+        elsif host
+          Compute.transfer_host_kv(ctx,start,n,nil)
+        else
+          Compute.transfer_kv(ctx,start,@kv_scratch.first*4,@kv_scratch.last*4,n,nil,nil,false)
+        end)
       end
     end
 

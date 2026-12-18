@@ -166,6 +166,7 @@ module Citron
       kv_bytes = @target.kv_bytes(tokens.size)
       images = @images&.save_entries(tokens)
       previous = read_manifest(path, fingerprint)
+      raise ArgumentError, "existing slot is incompatible; choose a different filename" if File.file?(path) && !previous
       # Only trust the log up to the committed size; a larger file holds an
       # uncommitted tail from a crashed save, a smaller one is unusable.
       committed = previous && File.file?(kv_path) && File.size(kv_path) >= previous[:kv_size] ?
@@ -208,7 +209,7 @@ module Citron
           file.fsync
         end
         File.rename(temporary, path)
-        persist_checkpoints(path, fingerprint)
+        persist_checkpoints(path, fingerprint, metadata[:generation])
         [tokens.size, File.size(path) + File.size(kv_path)]
       ensure
         File.unlink(temporary) if File.exist?(temporary)
@@ -250,11 +251,13 @@ module Citron
       raise ArgumentError, 'truncated session KV file' unless File.file?(kv_path) && File.size(kv_path) >= committed
       chunks, total = replay_kv(kv_path, committed)
       raise ArgumentError, 'session KV length mismatch' unless total == expected
-      @target.transfer_kv(tokens.size, chunks)
+      restored_checkpoints = load_checkpoints(path, fingerprint, metadata[:generation])
+      @target.transfer_kv(tokens.size, chunks, tokens.size)
       @target.tokens.replace(tokens)
       @target.rewind(tokens.size, metadata[:target])
       @drafter&.rewind(draft)
-      self.checkpoints = load_checkpoints(path, fingerprint)
+      self.checkpoints = restored_checkpoints
+      @branches = []
       @key = nil
       @cached_tokens = tokens.size
       @slot_restored = true
@@ -685,7 +688,7 @@ module Citron
 
     # Checkpoint files live beside the session file, one per turn-boundary
     # position, so vram-mux can score and evict them model-agnostically.
-    def persist_checkpoints(path, fingerprint)
+    def persist_checkpoints(path, fingerprint, generation)
       Dir.glob("#{path}.ckpt.*").each { |stale| File.unlink(stale) }
       stamp = Time.now.to_i
       @checkpoints.each do |position, states|
@@ -696,7 +699,7 @@ module Citron
           File.open(temporary, 'wb') do |file|
             file.write(CHECKPOINT_MAGIC)
             SessionCodec.dump({version: 1, position: position, timestamp: stamp,
-                               key: @key, fingerprint: fingerprint}, file)
+                               key: @key, fingerprint: fingerprint, generation: generation}, file)
             SessionCodec.dump(target_state, file)
             SessionCodec.dump(draft_state, file)
             file.flush
@@ -709,10 +712,10 @@ module Citron
       end
     end
 
-    def load_checkpoints(path, fingerprint)
+    def load_checkpoints(path, fingerprint, generation)
       checkpoints = {}
       Dir.glob("#{path}.ckpt.*").sort.each do |checkpoint_path|
-        next unless File.file?(checkpoint_path)
+        next unless File.file?(checkpoint_path) && checkpoint_path.match?(/\.ckpt\.\d+\z/)
         File.open(checkpoint_path, 'rb') do |file|
           unless file.read(CHECKPOINT_MAGIC.bytesize) == CHECKPOINT_MAGIC
             raise ArgumentError, 'not a Citron checkpoint file'
@@ -724,6 +727,8 @@ module Citron
           unless metadata[:fingerprint] == fingerprint
             raise ArgumentError, 'checkpoint belongs to another model'
           end
+          # If a crash interrupted checkpoint replacement, only the matching generation is safe.
+          next unless metadata[:generation] == generation
           position = metadata[:position]
           checkpoints[position] = [SessionCodec.load(file), SessionCodec.load(file)]
         end

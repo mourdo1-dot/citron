@@ -30,15 +30,19 @@ class DiskCacheTest < Minitest::Test
       @kv.slice!(position..)
     end
 
-    def prefill(ids)
+    def prefill(ids, ahead: [])
       n = position
       @tokens.concat(ids)
       ids.size.times { |i| @kv << [n + i].pack('s<') }
       yield n, ids.size
     end
 
-    def transfer_kv(n, data=nil)
-      @kv = data ? data.flat_map { |chunk| chunk.scan(/../) } : Array.new(n) { 'kv' }
+    def transfer_kv(n, data=nil, stored_tokens=nil)
+      if stored_tokens
+        @kv = data.flat_map { |chunk| chunk.scan(/../m) }.first(n)
+      else
+        data.concat([@kv.first(n).join])
+      end
     end
 
     def each_kv(tokens, from: 0)
@@ -88,7 +92,7 @@ class DiskCacheTest < Minitest::Test
         cache.load(sampling: @sampling)
         restored, bytes = cache.restore_session(path, fingerprint: 'model-fp')
         assert_equal [3, File.size(path) + File.size("#{path}.kv")], [restored, bytes]
-        assert_equal 3, cache.live_tokens
+        assert_equal [1, 2, 3], cache.live_tokens
         assert_equal 3, cache.cached_tokens
         # continuing a chain that extends the restored tokens reuses the live state
         cache.generate([1, 2, 3, 4], 0, sampling: @sampling, seed: 1, reuse: true)
@@ -122,7 +126,7 @@ class DiskCacheTest < Minitest::Test
         cache.save_session(path, fingerprint: 'model-fp')
       end
       with_cache do |cache|
-        cache.load(sampling: Citron::Sampling.new(temperature: 0))
+        cache.load(sampling: Citron::Sampling.new(presence_penalty: 1.0))
         error = assert_raises(ArgumentError) { cache.restore_session(path, fingerprint: 'model-fp') }
         assert_match(/configuration mismatch/, error.message)
       end
@@ -227,7 +231,7 @@ class DiskCacheTest < Minitest::Test
       with_cache(images: restored) do |cache|
         cache.load(sampling: @sampling)
         cache.restore_session(path, fingerprint: 'model-fp')
-        assert_equal 2, cache.live_tokens
+        assert_equal [-1, 2], cache.live_tokens
         assert_equal saved.saved, restored.restored, 'prepared images must round trip byte-for-byte'
       end
     end
@@ -266,7 +270,7 @@ class DiskCacheTest < Minitest::Test
         cache.load(sampling: @sampling)
         restored, = cache.restore_session(path, fingerprint: 'model-fp')
         assert_equal 3, restored
-        assert_equal 3, cache.live_tokens
+        assert_equal [7, 8, 9], cache.live_tokens
         target = cache.instance_variable_get(:@target)
         assert_equal [7, 8, 9], target.tokens
       end
