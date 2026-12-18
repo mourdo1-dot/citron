@@ -489,8 +489,8 @@ module Citron
       proposals = []
       confidences = [] if adaptive
       (width-1).times do |i|
-        ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
-        logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
+        ids = raw.unpack('e16',offset:i*1088).map!(&:to_i)
+        logits = raw.unpack('e16',offset:i*1088+64*(1+predecessor))
         # Stop before drawing the next proposal, so all retained draws still
         # follow the q used by the rejection sampler. In greedy mode use the
         # untempered distribution for the confidence test.

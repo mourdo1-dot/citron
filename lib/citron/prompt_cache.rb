@@ -452,6 +452,11 @@ module Citron
     def reusable(tokens, checkpoints, ids, boundary)
       n = 0
       max = [tokens.size,boundary].min
+      # Compare complete spans in Ruby's native array loop. A mismatch still
+      # needs its exact position to select the correct recurrent checkpoint.
+      while n + 4096 <= max && ids[n,4096] == tokens[n,4096]
+        n += 4096
+      end
       n += 1 while n < max && ids[n] == tokens[n]
       return n if n == tokens.size
       checkpoints.keys.select { |pos| pos <= n }.max || 0

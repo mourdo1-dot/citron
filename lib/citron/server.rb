@@ -1067,9 +1067,12 @@ module Citron
     # - the last assistant turn before it: reasoning-trim cuts that turn's thinking once a newer one exists.
     def turn_stops(ids)
       starts, ends = [], []
-      ids.each_with_index do |id, i|
+      i = 0
+      while i < ids.size
+        id = ids[i]
         starts << i if id == @im_start && i + 1 < ids.size
         ends << i if id == @end_thinking
+        i += 1
       end
       return [] if starts.size < 2
       role = ->(i) { Vocab.piece(@vocab, ids[i + 1]).to_s }
@@ -1077,14 +1080,15 @@ module Citron
       closing = starts[-2] if role.(closing).start_with?('assistant')
       stops = []
       stops << closing if role.(closing).start_with?('system')
-      before = starts.select { |i| i < closing }.reverse.find { |i| role.(i).start_with?('assistant') }
+      before = starts.reverse_each.find { |i| i < closing && role.(i).start_with?('assistant') }
       stops << before if before
       # 2026-12-16 15:39: reasoning-trim keeps a step's thinking whole while it is the open plan, and cuts it once a
       # later step writes a file. That step sat 15K tokens before the prompt's end, with no checkpoint near it, so
       # the cut went back to the 8K grid: 59,588 tokens read again (32 s). The earlier assistant turns whose
       # thinking is still long and uncut are the next places a request can part, so they get a checkpoint too when
       # the prompt is read through them (the newest UNCUT_STOPS of them).
-      uncut = starts.select { |i| i < (before || closing) && role.(i).start_with?("assistant") }.reverse.lazy.select do |i|
+      uncut = starts.reverse_each.lazy.select do |i|
+        next false unless i < (before || closing) && role.(i).start_with?("assistant")
         finish = ends.bsearch { |e| e > i } or next false
         next false if finish - i < 600
         head = ids[i + 2, 10].map { |t| Vocab.piece(@vocab, t).to_s }.join
@@ -1101,8 +1105,9 @@ module Citron
     # message, so the end of the first block covered only the tools. Conversations that share the instructions part
     # here, and the prompt cache keeps a branch checkpoint at this place.
     def prefix_end(ids)
-      ids.each_with_index do |id, i|
-        next unless id == @im_start && i.positive? && i + 1 < ids.size
+      i = 0
+      while (i += 1) < ids.size - 1
+        next unless ids[i] == @im_start
         role = Vocab.piece(@vocab, ids[i + 1]).to_s
         return (i + 1 < ids.size - 1 ? i : nil) unless role.start_with?('system')
       end

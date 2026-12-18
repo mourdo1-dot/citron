@@ -133,7 +133,11 @@ module Citron
     # Follow a token history, keeping the common prefix.
     def sync(tokens)
       n = 0
-      n += 1 while n < size && n < tokens.size && @ids[n] == tokens[n]
+      limit = [size, tokens.size].min
+      while n + 4096 <= limit && @ids[n,4096] == tokens[n,4096]
+        n += 4096
+      end
+      n += 1 while n < limit && @ids[n] == tokens[n]
       truncate(n)
       append(tokens.drop(n))
     end
@@ -145,7 +149,7 @@ module Citron
       # flatten! below returns nil for an empty table, which crashed every image prompt on a new graph.
       return ''.b if ids.empty?
       slot = size
-      upcoming, base = slot.zero? ? [0,0] : @table.byteslice((slot-1)*WORDS*4+12,8).unpack('L2')
+      upcoming, base = slot.zero? ? [0,0] : @table.unpack('L2', offset: (slot-1)*WORDS*4+12)
       return append_text(ids, slot, upcoming, base) unless ids.any?(&:negative?)
       ids.each do |id|
         if id.negative?
@@ -165,23 +169,28 @@ module Citron
       words(slot, ids.size)
     end
 
-    # Text only: each token's (t, h, w) is the next position, so the rows are
-    # built from one range without the general path's per-token pack,
-    # byteslice and unpack (about 90 ms for a 65,024-token prefill, now 60).
+    # Build both packed layouts in one pass. A pool spanning an earlier
+    # chunk can start on an image, so read its full (t,h,w) from the table.
     def append_text(ids, slot, upcoming, base)
       return ''.b if ids.empty?
-      n = ids.size
-      t = (upcoming...upcoming+n).to_a
-      @table << t.zip(t, t, t.map(&:succ), Array.new(n, base)).flatten.pack('L*')
-      @ids.concat(ids)
-      # Per token: (u, u, u), then the first member of the pool it ends: three
-      # tokens earlier, from the table when that falls before this chunk.
-      first = t.each_with_index.map do |u, j|
-        s = slot + j
-        next [u, u, u] unless s % 4 == 3
-        j >= 3 ? [u-3, u-3, u-3] : triple(s-3)
+      rows = []
+      output = []
+      j = 0
+      while j < ids.size
+        u = upcoming + j
+        rows.push(u, u, u, u+1, base)
+        if (slot+j) % 4 != 3
+          output.push(u, u, u, u, u, u)
+        elsif j >= 3
+          output.push(u, u, u, u-3, u-3, u-3)
+        else
+          output.push(u, u, u, *triple(slot+j-3))
+        end
+        j += 1
       end
-      t.zip(first).flat_map { |u, f| [u, u, u, *f] }.pack('L*')
+      rows.pack('L*', buffer: @table)
+      @ids.concat(ids)
+      output.pack('L*')
     end
 
     def words(slot, count)
@@ -193,6 +202,6 @@ module Citron
 
     private
 
-    def triple(slot) = @table.byteslice(slot*WORDS*4, 12).unpack('L3')
+    def triple(slot) = @table.unpack('L3', offset: slot*WORDS*4)
   end
 end

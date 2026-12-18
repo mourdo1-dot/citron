@@ -66,13 +66,27 @@ module Citron
         count += values[i]
         break if count >= limit
       end
-      probs.transform_values { |v| v/count }
+      probs.transform_values! { |v| v/count }
     end
 
+    ROW_FORMATS = Array.new(MAX_TOP_K+1) { |n| ('L<e'*n).freeze }.freeze
+
     def target(row)
-      pairs = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a
-      pairs = pairs.sort_by { |_, logit| -logit }.first(@top_k) if pairs.size > @top_k
-      ids, logits = pairs.transpose
+      n = row.bytesize/8
+      flat = row.unpack(ROW_FORMATS[n] || 'L<e'*n)
+      # Qwen returns exactly k candidates in order. Keep the original sort
+      # (including its tie handling) for wider candidate buffers.
+      if n > @top_k
+        ids, logits = flat.each_slice(2).sort_by { |_, logit| -logit }.first(@top_k).transpose
+      else
+        ids = Array.new(n)
+        logits = Array.new(n)
+        i = 0
+        while i < n
+          ids[i], logits[i] = flat[2*i], flat[2*i+1]
+          i += 1
+        end
+      end
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
 

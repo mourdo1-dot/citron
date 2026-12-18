@@ -117,7 +117,7 @@ module Citron
           @gpu_times = "\0" * (@forecast_labels.size*8)
         end
         Compute.check(Compute.finish(ctx))
-        [8,32].each_with_index do |batch,i|
+        [2,8,32].each_with_index do |batch,i|
           Compute.check(Compute.begin_extra(ctx,i))
           record_injection(batch)
           Compute.check(Compute.finish(ctx))
@@ -141,8 +141,10 @@ module Citron
       raise 'nonconsecutive draft features' if @next_pos && pos!=@next_pos
       @first ||= pos
       @host[@inject_params*4,16] = [pos,n,@first,source_row].pack('L4')
-      mode = n<=8 ? 2 : 3
-      if defer
+      # Native run_draft can fuse slots 2 and 3. Larger prompt and copy
+      # batches use the full-size command and must finish before forecast.
+      mode = n<=2 ? 2 : (n<=8 ? 3 : 4)
+      if defer && mode <= 3
         @pending_injection = mode
       else
         Compute.check(Compute.run_chain(@chain,1,mode))
