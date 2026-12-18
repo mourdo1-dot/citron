@@ -1,0 +1,75 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved,first,count; } p;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+vec4 load4(uint i) { return vec4(readf(i),readf(i+16),readf(i+32),readf(i+48)); }
+
+// A half-wave owns a complete value channel. Fold the contributions 32 and
+// 16 lanes apart locally, in the same order as the scalar recurrence.
+float reduce(vec4 x) {
+    precise float a=x.x+x.z, b=x.y+x.w;
+    precise float v=a+b;
+    [[unroll]] for(uint step=8;step>0;step>>=1) { precise float next=v+subgroupShuffleXor(v,step); v=next; }
+    return v;
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex%16, row=gl_WorkGroupID.x*2+gl_LocalInvocationIndex/16;
+    uint head=row/128, state=p.state+row*128+lane;
+    precise vec4 s0=load4(state), s1=load4(state+64);
+#ifdef COMMIT
+    uint valid=p.batch;
+#else
+    uint valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
+#endif
+    // Dedicated eight-word verifier/commit ABI; no prefill range parameters.
+    uint end=valid;
+    // Keep two tokens of keys, queries and coefficients live per lane.
+    const uint CHUNK=2;
+    for(uint group=0;group<end;group+=CHUNK) {
+        vec4 keys0[CHUNK], keys1[CHUNK], coeff[CHUNK];
+#ifndef COMMIT
+        vec4 queries0[CHUNK], queries1[CHUNK];
+#endif
+        float values[CHUNK];
+        [[unroll]] for(uint i=0;i<CHUNK;i++) {
+            uint t=min(valid-1,group+i), base=p.x+t*128*(2*p.kh+p.vh);
+            uint q=base+(head%p.kh)*128+lane, k=q+128*p.kh;
+            uint c=p.coefficients+4*(t*p.vh+head);
+            keys0[i]=load4(k); keys1[i]=load4(k+64);
+#ifndef COMMIT
+            queries0[i]=load4(q); queries1[i]=load4(q+64);
+#endif
+            coeff[i]=vec4(readf(c),readf(c+1),readf(c+2),readf(c+3));
+            values[i]=readf(base+256*p.kh+row);
+        }
+        [[unroll]] for(uint i=0;i<CHUNK;i++) {
+            if(group+i>=end) break;
+            vec4 k0=keys0[i], k1=keys1[i], c=coeff[i];
+            precise vec4 d0=s0*c.z, d1=s1*c.z;
+            precise vec4 d0k=d0*k0, d1k=d1*k1;
+            precise vec4 pred=d0k*c.y;
+            pred=fma(d1k,vec4(c.y),pred);
+            precise float vdiff=values[i]-reduce(pred);
+            precise float err=vdiff*c.w;
+            precise vec4 ek0=err*k0, ek1=err*k1;
+            s0=fma(ek0,vec4(c.y),d0);
+            s1=fma(ek1,vec4(c.y),d1);
+#ifndef COMMIT
+            precise vec4 s0q=s0*queries0[i], s1q=s1*queries1[i];
+            precise vec4 proj=s0q*c.x;
+            proj=fma(s1q,vec4(c.x),proj);
+            float y=reduce(proj);
+            if(lane==0) w[p.result+(group+i)*128*p.vh+row]=floatBitsToUint(y);
+#endif
+        }
+    }
+#ifndef VERIFY_ROWS
+    [[unroll]] for(uint i=0;i<4;i++) {
+        w[state+i*16]=floatBitsToUint(s0[i]);
+        w[state+64+i*16]=floatBitsToUint(s1[i]);
+    }
+#endif
+}

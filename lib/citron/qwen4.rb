@@ -1098,6 +1098,20 @@ module Citron
       end
     end
 
+    # Keep the optional verifier ABI separate from the prefill-range binary.
+    # Older packages without both base and workspace variants stay on stock.
+    def verification_delta_shader(name)
+      return name unless ENV['CITRON_VERIFY_DELTA_WAVE32'] == '1'
+      unless defined?(@verification_delta_wave32_available)
+        dir = File.expand_path('../../build', __dir__)
+        @verification_delta_wave32_available = %w[qwen4_verify_delta_wave32 qwen4_delta_commit_wave32].all? do |shader|
+          File.file?(File.join(dir, "#{shader}.spv")) &&
+            File.file?(File.join(dir, 'workspace', "#{shader}.spv"))
+        end
+      end
+      @verification_delta_wave32_available ? "#{name}_wave32" : name
+    end
+
     def recurrent(x)
       width, kh, vh = %w[state_size group_count time_step_rank].map { |k| meta("ssm.#{k}") }
       channels = width * (2*kh+vh)
@@ -1130,7 +1144,7 @@ module Citron
                      kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
             update = [inputs,coefficients,delta_state,core,kh,vh,rows,@position]
             [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
-             [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]]
+             [prompt_kernel(verification_delta_shader('qwen4_verify_delta')),delta_op[1]/2,update,1]]
           end
         end
       end

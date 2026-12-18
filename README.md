@@ -99,6 +99,15 @@ faster prefill with identical output and cache state. Sampled OpenCode jobs
 did not show an overall speedup. Set `CITRON_PREFILL_MIXER_BARRIER=0` to
 restore the previous barrier behavior.
 
+### Optional wave32 recurrent verification
+
+Set `CITRON_VERIFY_DELTA_WAVE32=1` to try the separate wave32 verifier and
+accepted-prefix commit kernels. If any matching base or workspace shader
+is missing, Citron keeps using the existing kernels. The prefill shader,
+PLE replay, scheduler, and sampling settings are unchanged. The RX 9060 XT
+lab measured a small reduction in verifier time; actual job throughput
+depends on speculative acceptance and workload.
+
 ### Optional checkpoint thinning
 
 Windows still defaults to the existing 8 GiB prompt-cache budget, with

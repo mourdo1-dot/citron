@@ -203,7 +203,7 @@ module Citron
       end
       @param_prefixes = nil
       # Kernel ids are final once the layers have registered their weights.
-      @commit_kernel = prompt_kernel('qwen4_delta_commit') unless @recurrent_commits.empty?
+      @commit_kernel = prompt_kernel(verification_delta_shader('qwen4_delta_commit')) unless @recurrent_commits.empty?
       @saving_prefix = false
       @batch = max_batch
       @prompt_base,@prompt_params,@prompt_dispatches = main

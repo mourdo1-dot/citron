@@ -138,6 +138,14 @@ build/qwen4_verify_delta.spv: shaders/qwen4_delta_prompt.comp shaders/wave_sum64
 build/qwen4_delta_commit.spv: shaders/qwen4_delta_prompt.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DCOMMIT -O $< -o $@
 
+all: build/qwen4_verify_delta_wave32.spv build/qwen4_delta_commit_wave32.spv
+
+build/qwen4_verify_delta_wave32.spv: shaders/qwen4_delta_wave_verify.comp | build
+	glslc --target-env=vulkan1.3 -DVERIFY_ROWS -O $< -o $@
+
+build/qwen4_delta_commit_wave32.spv: shaders/qwen4_delta_wave_verify.comp | build
+	glslc --target-env=vulkan1.3 -DCOMMIT -O $< -o $@
+
 build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv: build/%.spv: shaders/%.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
@@ -252,7 +260,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) kv_stage_copy attention_tile attention_tile
     qwen4_delta_prompt qwen4_delta_wave qwen4_delta_wave_ranges qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
     qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_pair qwen4_sparse_union qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
-    qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
+    qwen4_verify_delta qwen4_delta_commit qwen4_verify_delta_wave32 qwen4_delta_commit_wave32 qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
 all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
 
