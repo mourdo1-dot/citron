@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'tmpdir'
+require_relative '../lib/citron/graph'
 require_relative '../lib/citron/images'
 require_relative '../lib/citron/prompt_cache'
 
@@ -270,5 +271,29 @@ class DiskCacheTest < Minitest::Test
         assert_equal [7, 8, 9], target.tokens
       end
     end
+  end
+
+  # The native transfer_kv takes eight arguments (ctx, offset, scratch, chunk,
+  # bytes, data, position, restore). each_kv must match that arity or every
+  # disk save dies with an ArgumentError inside the slot protocol.
+  def test_each_kv_matches_native_transfer_kv_arity
+    graph = Citron::Graph.allocate
+    graph.instance_variable_set(:@kv_layout, [[0, 4, 1]])
+    graph.instance_variable_set(:@kv_scratch, [16, 32])
+    original = Citron::Compute.method(:transfer_kv)
+    received = nil
+    Citron::Compute.define_singleton_method(:transfer_kv) do |ctx, offset, scratch, chunk, bytes, data, position, restore|
+      received = [ctx, offset, scratch, chunk, bytes, data, position, restore]
+      'chunk-data'
+    end
+    ctx = Object.new
+    chunks = []
+    begin
+      graph.each_kv(ctx, 8, from: 0) { |chunk| chunks << chunk }
+    ensure
+      Citron::Compute.define_singleton_method(:transfer_kv, original)
+    end
+    assert_equal ['chunk-data'], chunks
+    assert_equal [ctx, 0, 64, 128, 128, nil, nil, false], received
   end
 end

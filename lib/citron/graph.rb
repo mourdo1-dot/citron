@@ -160,7 +160,7 @@ module Citron
       @kv_layout.each do |offset,stride,ratio|
         first = from / ratio
         n = (tokens/ratio - first)*stride*4
-        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil)
+        yield Compute.transfer_kv(ctx,(offset + first*stride)*4,@kv_scratch.first*4,@kv_scratch.last*4,n,nil,nil,false)
       end
     end
 
