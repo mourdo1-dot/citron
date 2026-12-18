@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require 'stringio'
 require 'tmpdir'
 require_relative '../lib/citron/server'
@@ -93,6 +94,51 @@ class ServerTest < Minitest::Test
     assert_equal 2,frames[-2].dig('timings','predicted_n')
     assert_equal frames[-2]['timings'],frames.last['timings']
     assert_equal 1,frames.map { |f| f['id'] }.uniq.size
+  end
+
+  def test_disconnect_during_prefill_and_decode
+    path = ENV['CITRON_VULKAN_MODEL']
+    skip unless path && defined?(Citron::Compute::Context)
+    server = Citron::Server.new(path,context_size:4096,temperature:0,reasoning:'off',seed:1)
+    cache = server.instance_variable_get(:@cache)
+    request = lambda do |socket,progress,reuse|
+      data = {prompt:'Write a Ruby function to find prime numbers. '*8, max_tokens:6,
+              stream:true, return_progress:progress, cache_prompt:reuse}
+      res = Response.new(200)
+      server.handle(Request.new('/v1/completions','POST',JSON.generate(data)),res)
+      res.body.call(socket)
+    end
+    complete = lambda do |reuse|
+      socket = StringIO.new
+      request.call(socket,false,reuse)
+      socket.string.scan(/^data: (\{.*\})$/).map { |line| JSON.parse(line.first).dig('choices',0,'text') }
+    end
+    expected = complete.call(false)
+    target = cache.instance_variable_get(:@target)
+    [true,false].each do |progress|
+      socket = Object.new
+      writes = 0
+      socket.define_singleton_method(:write) do |data|
+        writes += 1
+        raise Errno::EPIPE if writes == 2
+        data.bytesize
+      end
+      request.call(socket,progress,false)
+      assert_equal 2,writes
+      assert_same target,cache.instance_variable_get(:@target)
+      assert_equal expected,complete.call(true)
+    end
+  ensure
+    server&.close
+  end
+
+  def test_stream_reports_inference_io_errors
+    res = Response.new(200)
+    socket = StringIO.new
+    @server.send(:stream_response,res,{},false,false,nil,-> { raise IOError, 'spill failed' })
+    _,log = capture_io { res.body.call(socket) }
+    assert_includes log,'spill failed'
+    assert_includes socket.string,'Inference failed'
   end
 
   def test_usage_distinguishes_cached_tokens_from_total_input

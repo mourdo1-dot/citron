@@ -72,6 +72,19 @@ module Citron
     class Cancelled < StandardError; end
     SPACING = 8192
     PARK_LOSS = 2048
+    # Upstream 446456c: older recurrent checkpoints may be thinned relative
+    # to their distance from the active tail. Windows keeps its dense policy
+    # and budget by default since the optimum depends on actual rewind patterns.
+    GROWTH = 0.5
+    def self.thin_checkpoints(positions, tail, protected: [])
+      kept = [tail]
+      older = positions.select { |n| n < tail }.sort.reverse
+      older.each_with_index do |n,i|
+        newer = kept.last
+        kept << n if protected.include?(n) || newer - (older[i+1] || 0) > [SPACING, GROWTH*(tail-newer)].max
+      end
+      kept.drop(1)
+    end
     # A parked conversation lends its start to another one when at least this many tokens are shared (copy_start).
     SHARED_MIN = 4096
     MAX_CHECKPOINTS = 32
@@ -99,6 +112,7 @@ module Citron
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, prefill_batch: nil,
                    storage: :ram, images: nil, store: nil)
+      @thin_checkpoints = ENV['CITRON_CACHE_THIN'] == '1'
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
@@ -307,6 +321,7 @@ module Citron
     # new chat, a subagent or a compacted conversation with the same system prompt reads only its own messages.
     # progress: called with (tokens of the prompt in place, of them reused from the cache) while the prompt is read.
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, prefix_at: nil, stops: [], progress: nil, &emit)
+      @thin_request_stops = stops.uniq.sort.last(12) if @thin_checkpoints
       @pinned = prefix_at if prefix_at
       sampling = sampling.for_generation(@vocab, ids)
       if @slot_restored
@@ -415,6 +430,8 @@ module Citron
       # A failed dispatch may already have changed part of the device state.
       release_graph
       raise
+    ensure
+      @thin_request_stops = nil if @thin_checkpoints
     end
 
     private
@@ -646,7 +663,15 @@ module Citron
       # Keep the last eight turn boundaries, not one: OpenCode rewrites a recent turn (drops old thinking, swaps a tool
       # result for a pruned one), and an exact boundary there saves re-reading up to 8K tokens from the 8K grid.
       # (2026-12-16: twelve, so the uncut-thinking stops of Server#turn_stops outlast a few turns.)
-      extra[0...-12].each { |n| kept.delete(n) }
+      if @thin_checkpoints
+        protected = (extra.last(12) + (@thin_request_stops || []) + @branches + [@pinned]).compact.uniq
+        survivors = PromptCache.thin_checkpoints(kept.keys,position,protected:protected)
+        # Replacing a checkpoint at exactly this position must release its
+        # previous spill slot through checkpoints= before saving the new one.
+        kept.select! { |n,_| survivors.include?(n) }
+      else
+        extra[0...-12].each { |n| kept.delete(n) }
+      end
       bytes = state_bytes
       if bytes > @budget
         self.checkpoints = kept
@@ -656,12 +681,13 @@ module Citron
         @branches << position unless @branches.include?(position)
         while @branches.size > BRANCHES
           old = @branches.shift
-          kept.delete(old) unless (old % SPACING).zero?
+          kept.delete(old) unless (old % SPACING).zero? || protected&.include?(old)
         end
       end
       while !kept.empty? && (kept.size >= MAX_CHECKPOINTS || (kept.size+1)*bytes + parked_bytes > @budget)
         # Branches outlive the checkpoints of the conversation around them.
-        old = kept.each_key.find { |n| !@branches.include?(n) } || kept.each_key.first
+        old = kept.each_key.find { |n| !protected.include?(n) } if protected
+        old ||= kept.each_key.find { |n| !@branches.include?(n) } || kept.each_key.first
         kept.delete(old)
         @branches.delete(old)
       end

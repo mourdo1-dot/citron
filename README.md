@@ -1,5 +1,8 @@
 # Citron for Windows + RDNA4
 
+Upstream keeps other hardware ports in its [wiki](https://github.com/kazuho/citron/wiki)
+and the [macOS branch](https://github.com/kazuho/citron/tree/macOS).
+
 A tuned branch of [kazuho/citron](https://github.com/kazuho/citron) for **Windows 11 and a 16 GiB Radeon RX 9060 XT**. The intended workload is a single local coding agent with a long chat. It uses Vulkan, not HIP, and keeps the original model and quantization. It is not a new inference engine or a hardware support guarantee.
 
 **Test setup:** Radeon RX 9060 XT 16 GiB, Ryzen 7 5800X3D, 32 GB DDR4, NVMe SSD, Qwen4-35B-A3B GSQ-RCO IQ3_XXS with its companion Q8_0 lookup shard, and the Q8_0 DFlash2 drafter. Unless noted, runs used a 262,144-token context and a 4,096-token prefill batch. The window is shared by the prompt and the reply.
@@ -87,3 +90,17 @@ order. These are exploratory runs, not a guaranteed wall-clock improvement.
 4. For startup, time until `graph and session preload complete`. Separate a physical cold read from a restart with Windows' file cache warm. Report whether a saved session was restored.
 
 Licensed as in the original repository. See [LICENSE](LICENSE).
+
+### Optional checkpoint thinning
+
+Windows still defaults to the existing 8 GiB prompt-cache budget, with
+`--cache-size` and `--cache-ram` accepted. Use `--cache-size 1024` if you
+want upstream's 1 GiB budget. Separately, setting `CITRON_CACHE_THIN=1`
+keeps fewer old recurrent checkpoints while preserving recent boundaries,
+system-prefix pins and protected conversation branches until the normal hard
+limits apply. This can save host RAM, but may reread more tokens when editing
+far back. It does not change model weights, context capacity, or sampling.
+It is not enabled by default.
+
+For `rake test` with Minitest 6, install the `minitest-mock` gem alongside
+`minitest`; Minitest 5 includes it. The HTTP server/tests also use `webrick`.

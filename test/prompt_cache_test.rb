@@ -1,4 +1,5 @@
 require 'minitest/autorun'
+require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
@@ -158,6 +159,32 @@ class PromptCacheTest < Minitest::Test
       assert_includes widths, 256
       assert_equal slots.uniq, slots
       assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
+    end
+  end
+
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citron::PromptCache::SPACING
+    growth = Citron::PromptCache::GROWTH
+    thin = Citron::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+        # Every later tail accepts the current set without changes.
+        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
     end
   end
 

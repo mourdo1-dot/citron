@@ -84,6 +84,27 @@ class PromptSpillTest < Minitest::Test
     assert files.all?(&:closed?)
   end
 
+  def test_cancelled_prefill_discards_incomplete_draft_window
+    target = SessionTarget.new
+    c = cache(target)
+    draft = Struct.new(:position).new(0)
+    def draft.state_bytes = 0
+    def draft.flush_injection; end
+    def draft.rewind(state) = self.position = state
+    c.instance_variable_set(:@drafter,draft)
+    timings = Object.new
+    def timings.start_prompt(*) = nil
+    def timings.advance_prompt(*) = raise(Citron::PromptCache::Cancelled)
+    assert_raises(Citron::PromptCache::Cancelled) do
+      c.generate([1,2,3],0,sampling:Citron::Sampling.new,seed:1,reuse:true,timings:timings)
+    end
+    assert_same target,c.instance_variable_get(:@target)
+    assert_equal 0,target.position
+    assert_nil draft.position
+  ensure
+    c&.close
+  end
+
   def test_shared_checkpoint_survives_unkeyed_branch
     c = cache(sessions:2)
     a = Array.new(20000,1)
