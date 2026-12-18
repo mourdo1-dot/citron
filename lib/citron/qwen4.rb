@@ -293,7 +293,11 @@ module Citron
       if @batch >= 32
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
         shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
-        blocks = @batch > 1024 ? (0...@batch).step(1024).map { |first| [0,first,1024] } : [[]]
+        blocks = [[]]
+        if @batch > 1024 && delta_range_shader_available?
+          shader = 'qwen4_delta_wave_ranges'
+          blocks = (0...@batch).step(1024).map { |first| [0,first,1024] }
+        end
         blocks.each do |block|
           @prompt_dispatches << [prompt_kernel(shader),(params+block).pack('L*').ljust(64,"\0"),groups/2,1]
         end
@@ -302,6 +306,18 @@ module Citron
       update = args.dup
       update[0], update[8] = 34, coefficients
       prompt_op(0, groups, update, 0, @batch)
+    end
+
+    # Older Windows packages already contain qwen4_delta_wave.spv, but
+    # their shader ignores first/count. Never send partial dispatches to it.
+    # Workspace placement is finalized after recording the schedule, so
+    # require both versioned binaries before selecting the range-aware ABI.
+    def delta_range_shader_available?
+      return @delta_range_shader_available if defined?(@delta_range_shader_available)
+      dir = File.expand_path('../../build',__dir__)
+      name = 'qwen4_delta_wave_ranges.spv'
+      @delta_range_shader_available = File.file?(File.join(dir,name)) &&
+                                      File.file?(File.join(dir,'workspace',name))
     end
 
     def prompt_op(kernel, groups, args, first, count)

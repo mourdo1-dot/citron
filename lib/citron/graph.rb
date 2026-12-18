@@ -203,7 +203,7 @@ module Citron
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_pair qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_delta_wave_ranges qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_pair qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)
@@ -306,6 +306,7 @@ module Citron
               else
                 @prompt_kernels.key(kernel)&.first || KERNELS.fetch(kernel, 'projection')
               end
+      label = 'qwen4_delta_wave' if label == 'qwen4_delta_wave_ranges'
       if label == 'projection' && ENV['CITRON_PROFILE_WEIGHTS']=='1'
         # With the storage type and MiB, so the profile shows how close each read gets to the card's bandwidth.
         @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,format('%s %s %.1fMiB',t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight'),t.type,Weights.row_size(t)*t.dims.drop(1).reduce(1,:*)/1048576.0)] }
