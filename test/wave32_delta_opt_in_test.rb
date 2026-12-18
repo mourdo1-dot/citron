@@ -34,6 +34,26 @@ class Wave32DeltaOptInTest < Minitest::Test
     assert_equal 2, seen.count { |path| path.include?('/workspace/') }
   end
 
+  def test_uniform_address_variant_is_limited_to_width_four
+    ENV[KEY] = '1'
+    graph = Citron::Qwen4VerifierGraph.allocate
+    File.stub(:file?, true) do
+      [2,3,5,6,7,8].each do |width|
+        assert_equal 'qwen4_verify_delta_wave32', graph.send(:verification_delta_shader, NAMES.first, width: width)
+      end
+      assert_equal 'qwen4_verify_delta_wave32_uniform4', graph.send(:verification_delta_shader, NAMES.first, width: 4)
+      assert_equal 'qwen4_delta_commit_wave32', graph.send(:verification_delta_shader, NAMES.last, width: 4)
+    end
+  end
+
+  def test_missing_uniform_workspace_variant_leaves_wave32_usable
+    ENV[KEY] = '1'
+    graph = Citron::Qwen4VerifierGraph.allocate
+    File.stub(:file?, ->(path) { !path.end_with?('/workspace/qwen4_verify_delta_wave32_uniform4.spv') }) do
+      assert_equal 'qwen4_verify_delta_wave32', graph.send(:verification_delta_shader, NAMES.first, width: 4)
+    end
+  end
+
   def test_missing_base_or_workspace_falls_back_to_both_stock_shaders
     ENV[KEY] = '1'
     assert_equal NAMES, choose(->(path) { !path.end_with?('/workspace/qwen4_delta_commit_wave32.spv') })

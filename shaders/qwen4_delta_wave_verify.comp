@@ -17,7 +17,13 @@ float reduce(vec4 x) {
 }
 void main() {
     uint lane=gl_LocalInvocationIndex%16, row=gl_WorkGroupID.x*2+gl_LocalInvocationIndex/16;
+#ifdef WAVE32_UNIFORM_HEAD
+    // Each workgroup owns two adjacent rows. Every 64 groups share a head;
+    // derive it from the group ID alone so address generation stays uniform.
+    uint head=gl_WorkGroupID.x/64u, state=p.state+row*128+lane;
+#else
     uint head=row/128, state=p.state+row*128+lane;
+#endif
     precise vec4 s0=load4(state), s1=load4(state+64);
 #ifdef COMMIT
     uint valid=p.batch;

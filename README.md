@@ -105,7 +105,10 @@ Set `CITRON_VERIFY_DELTA_WAVE32=1` to try the separate wave32 verifier and
 accepted-prefix commit kernels. If any matching base or workspace shader
 is missing, Citron keeps using the existing kernels. The prefill shader,
 PLE replay, scheduler, and sampling settings are unchanged. The RX 9060 XT
-lab measured a small reduction in verifier time; actual job throughput
+lab measured a small reduction in verifier time. At width four, the
+optional uniform-address shader cut recurrent dispatch time about 2%
+(roughly 0.006 ms per verification) versus the original wave32 shader,
+without a material change in total verification time. Actual job throughput
 depends on speculative acceptance and workload.
 
 ### Optional checkpoint thinning

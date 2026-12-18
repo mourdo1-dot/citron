@@ -1100,7 +1100,7 @@ module Citron
 
     # Keep the optional verifier ABI separate from the prefill-range binary.
     # Older packages without both base and workspace variants stay on stock.
-    def verification_delta_shader(name)
+    def verification_delta_shader(name, width: nil)
       return name unless ENV['CITRON_VERIFY_DELTA_WAVE32'] == '1'
       unless defined?(@verification_delta_wave32_available)
         dir = File.expand_path('../../build', __dir__)
@@ -1109,7 +1109,17 @@ module Citron
             File.file?(File.join(dir, 'workspace', "#{shader}.spv"))
         end
       end
-      @verification_delta_wave32_available ? "#{name}_wave32" : name
+      return name unless @verification_delta_wave32_available
+      if name == 'qwen4_verify_delta' && width == 4
+        unless defined?(@verification_delta_wave32_uniform4_available)
+          dir = File.expand_path('../../build', __dir__)
+          tuned = 'qwen4_verify_delta_wave32_uniform4.spv'
+          @verification_delta_wave32_uniform4_available = File.file?(File.join(dir,tuned)) &&
+                                                          File.file?(File.join(dir,'workspace',tuned))
+        end
+        return 'qwen4_verify_delta_wave32_uniform4' if @verification_delta_wave32_uniform4_available
+      end
+      "#{name}_wave32"
     end
 
     def recurrent(x)
@@ -1144,7 +1154,7 @@ module Citron
                      kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
             update = [inputs,coefficients,delta_state,core,kh,vh,rows,@position]
             [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
-             [prompt_kernel(verification_delta_shader('qwen4_verify_delta')),delta_op[1]/2,update,1]]
+             [prompt_kernel(verification_delta_shader('qwen4_verify_delta', width: rows)),delta_op[1]/2,update,1]]
           end
         end
       end
