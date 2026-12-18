@@ -11,7 +11,10 @@ module Citron
   class SpillFile
     def self.open
       path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
-      io = File.open(path,File::RDWR|File::CREAT|File::EXCL|File::BINARY,0600)
+      flags = File::RDWR | File::CREAT | File::EXCL | File::BINARY
+      # Let Windows unlink the live spill handle, including on abrupt exit.
+      flags |= File::SHARE_DELETE if defined?(File::SHARE_DELETE)
+      io = File.open(path,flags,0600)
       begin
         File.unlink(path)
       rescue Errno::EACCES, Errno::EPERM
