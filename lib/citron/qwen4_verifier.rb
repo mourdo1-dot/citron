@@ -11,6 +11,8 @@ module Citron
     PROMPT_FEATURES = 15
     TAIL_WIDTH = 32
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
+    PLE_SNAPSHOT_COMMAND = 0x3fff_fffb
+
     attr_reader :raw_logits, :vocab_size, :tap
 
     def initialize(*args, taps: [], device_features: false, **kwargs)
@@ -77,12 +79,47 @@ module Citron
     end
 
     def prompt_op(kernel,groups,args,first,count)
+      if @saving_prefix && kernel.zero? && args.first == 28
+        # The scalar kernel establishes the target arithmetic. Replay that
+        # very same dispatch per verifier row and save the exact post-row
+        # state in the existing accepted-prefix snapshots. All GPU-local.
+        live = args.fetch(5)
+        saved = @prefix_states.fetch(live)
+        words = args.fetch(7) * 9
+        (first...first+count).each do |i|
+          params = args.dup
+          token_fields(28).each do |slot|
+            params[slot] += i*@strides.fetch(args[slot]) unless args[slot].zero?
+          end
+          @prompt_dispatches << [0,params.pack('L16'),groups,1]
+          regions = [live,saved+i*words,words].pack('L*').ljust(64,"\0")
+          @prompt_dispatches << [PLE_SNAPSHOT_COMMAND,regions,1,1]
+        end
+        return
+      end
       if @saving_prefix && kernel.zero? && (operand=STATE_OPERANDS[args.first])
         args = args.dup
         args[13] = @prefix_states.fetch(args[operand])
         args[14] = @batch
       end
       super
+    end
+
+    def record_grid(ctx, kernel, params, groups, batch, independent = false)
+      return record_local_state_copies(ctx,[params.unpack('L3')]) if kernel == PLE_SNAPSHOT_COMMAND
+      super
+    end
+
+    def record_local_state_copies(ctx,regions)
+      return if regions.empty?
+      if Compute.respond_to?(:local_copies)
+        return Compute.local_copies(ctx,regions.flatten.map { |v| v*4 }.pack('Q*'),regions.size)
+      end
+      # Legacy native extensions can perform the same disjoint state copies
+      # with the established GPU-local transfer and barrier primitive.
+      regions.each do |live,saved,words|
+        Compute.link(ctx,ctx,saved*4,live*4,words*4)
+      end
     end
 
     def prefix_state(state) = @prefix_states.fetch(state)
@@ -220,7 +257,7 @@ module Citron
             [snapshots+(rows-1)*words,live,words]
           end
         end
-        Compute.local_copies(ctx,regions.flatten.map { |v| v*4 }.pack('Q*'),regions.size) unless regions.empty?
+        record_local_state_copies(ctx,regions)
         if rows
           # Apply the accepted rows to each DeltaNet state. The layers are
           # independent; the last dispatch's barrier covers them all.
