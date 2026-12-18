@@ -65,12 +65,12 @@ Set your client's OpenAI-compatible base URL to `http://127.0.0.1:8081/v1` and u
 
 The later [prefill-kernel A/B results](docs/windows-rdna4-tuning.md#wide-prefill-and-long-context-attention) cover two additional source commits. Keep old server cache files backed up when changing shader builds; the default compatibility check still applies.
 
-### Experimental width-2 verifier on RDNA4
+### Width-2 verifier on RDNA4
 
-After rebuilding the shaders, set `$env:CITRON_VERIFY_INPUT2 = '1'` before
-launching Citron to use two active Wave32s instead of four waves (two masked)
-for the FFN router/quantization input dispatch at speculative width 2. Unset
-the variable to use the stock path. Other widths, weights, sampling, target
+After rebuilding the shaders, Citron uses two active Wave32s instead of four
+waves (two masked) by default for the FFN router/quantization input dispatch
+at speculative width 2. Set `$env:CITRON_VERIFY_INPUT2 = '0'` before launching
+Citron to use the stock path. Other widths, weights, sampling, target
 verification and rollback are unchanged.
 
 On the RX 9060 XT 16 GB test system, scalar and verifier/rollback logit checks

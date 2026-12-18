@@ -1067,7 +1067,7 @@ module Citron
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
         verify = @saving_prefix && rows >= 2
         # At width two the stock workgroup launches two otherwise idle waves.
-        input_shader = rows == 2 && ENV['CITRON_VERIFY_INPUT2'] == '1' ? 'qwen4_ffn_verify_input2' : 'qwen4_ffn_verify_input'
+        input_shader = rows == 2 && ENV.fetch('CITRON_VERIFY_INPUT2', '1') == '1' ? 'qwen4_ffn_verify_input2' : 'qwen4_ffn_verify_input'
         stages = [verify ? [prompt_kernel(input_shader,[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && rows >= 4
