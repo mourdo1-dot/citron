@@ -16,18 +16,40 @@ class SamplingTest < Minitest::Test
     assert_equal [0.7,0.9,false], [settings.temperature, settings.top_p, settings.penalties?]
   end
 
-  def test_effort_updates_only_template_controls
-    text = "First line\nSecond line\n"
-    turn = "<|im_start|>user\n#{text}<|im_end|>\n"
-    header = "<|im_start|>system\nReasoning effort is set to high."
-    assistant = "<|im_start|>assistant\n<think>"
-    high = Citron::Sampling.new(reasoning: 'high')
-    assert_equal header + "<|im_end|>\n" + turn + assistant, high.format_prompt(text)
-    formatted = header + "\n\nTool definitions<|im_end|>\n" + turn + assistant
-    off = Citron::Sampling.new(reasoning: 'off')
-    assert_equal formatted.sub('high.', 'off.') + '</think>', off.format_prompt(formatted)
-    assert_equal formatted, high.format_prompt(off.format_prompt(formatted))
-    assert_same formatted, Citron::Sampling.new.format_prompt(formatted)
+  def test_effort_header_mode_updates_only_template_controls
+    with_effort_placement('0') do
+      base, assistant, text, high, off = effort_fixture
+      formatted = base + assistant
+      assert_equal effort_plain(text, assistant), high.format_prompt(text)
+      assert_equal formatted.sub('high.', 'off.') + '</think>', off.format_prompt(formatted)
+      assert_equal formatted, high.format_prompt(off.format_prompt(formatted))
+      assert_same formatted, Citron::Sampling.new.format_prompt(formatted)
+
+      %w[low xhigh].each do |effort|
+        assert_equal formatted.sub('high.', "#{effort}."),
+                     Citron::Sampling.new(reasoning: effort).format_prompt(formatted)
+      end
+    end
+  end
+
+  def test_default_effort_mode_keeps_cached_history_and_places_override_at_reply
+    with_effort_placement(nil) do
+      base, assistant, text, high, off = effort_fixture
+      formatted = base + assistant
+      assert_equal effort_plain(text, assistant), high.format_prompt(text)
+      assert_equal formatted + '</think>', off.format_prompt(formatted)
+      assert_equal formatted, high.format_prompt(off.format_prompt(formatted))
+      assert_same formatted, Citron::Sampling.new.format_prompt(formatted)
+
+      {
+        'low' => 'Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.',
+        'xhigh' => 'Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.'
+      }.each do |effort, instruction|
+        override = "<|im_start|>system\nReasoning effort is set to #{effort}. #{instruction}<|im_end|>\n"
+        assert_equal base + override + assistant,
+                     Citron::Sampling.new(reasoning: effort).format_prompt(formatted)
+      end
+    end
   end
 
   def test_plain_input_is_a_chat_turn_by_default
@@ -62,5 +84,29 @@ class SamplingTest < Minitest::Test
      {min_p: 1.1}, {presence_penalty: Float::NAN}, {repetition_penalty: 0}].each do |args|
       assert_raises(ArgumentError) { Citron::Sampling.new(**args) }
     end
+  end
+
+  private
+
+  def with_effort_placement(mode)
+    previous = ENV['CITRON_EFFORT_END']
+    ENV['CITRON_EFFORT_END'] = mode
+    yield
+  ensure
+    ENV['CITRON_EFFORT_END'] = previous
+  end
+
+  def effort_fixture
+    text = "First line\nSecond line\n"
+    turn = "<|im_start|>user\n#{text}<|im_end|>\n"
+    header = "<|im_start|>system\nReasoning effort is set to high."
+    assistant = "<|im_start|>assistant\n<think>"
+    [header + "\n\nTool definitions<|im_end|>\n" + turn, assistant, text,
+     Citron::Sampling.new(reasoning: 'high'), Citron::Sampling.new(reasoning: 'off')]
+  end
+
+  def effort_plain(text, assistant)
+    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" \
+      "<|im_start|>user\n#{text}<|im_end|>\n" + assistant
   end
 end
