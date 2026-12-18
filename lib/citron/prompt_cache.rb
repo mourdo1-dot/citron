@@ -680,7 +680,7 @@ module Citron
           total += size
         end
       end
-      [Enumerator.new { |out| chunks.each_with_index { |chunk, i| out << (chunk || +''.b) } }, total]
+      [chunks.each_with_index.map { |chunk, _| chunk || +''.b }, total]
     end
 
     # Checkpoint files live beside the session file, one per turn-boundary

@@ -296,4 +296,21 @@ class DiskCacheTest < Minitest::Test
     assert_equal ['chunk-data'], chunks
     assert_equal [ctx, 0, 64, 128, 128, nil, nil, false], received
   end
+
+  # replay_kv must hand restore an indexable Array, not a lazy Enumerator:
+  # Graph#transfer_kv reads chunks by position (kv[pos]).
+  def test_replay_kv_returns_an_indexable_array
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'slot.session')
+      with_cache do |cache|
+        cache.generate([1, 2, 3, 4], 0, sampling: @sampling, seed: 1, reuse: true)
+        cache.save_session(path, fingerprint: 'model-fp')
+        committed = File.size("#{path}.kv")
+        chunks, total = cache.send(:replay_kv, "#{path}.kv", committed)
+        assert_kind_of Array, chunks
+        assert_operator total, :>, 0
+        chunks.each { |c| assert_kind_of String, c }
+      end
+    end
+  end
 end
