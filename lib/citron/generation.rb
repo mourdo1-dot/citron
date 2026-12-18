@@ -193,7 +193,9 @@ module Citron
     end
 
     def speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:, width:, confidence:, adaptive:)
-      adaptive = DFlash2::AdaptiveWindow.new if adaptive
+      if adaptive
+        adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : DFlash2::CausalAdaptiveWindow.new
+      end
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
       Graph.extra_vram['DFlash2 drafter'] = graph.vram_bytes

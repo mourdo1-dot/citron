@@ -373,19 +373,14 @@ module Citron
       @drafter&.inject(boundary,1,defer:true)
       timings&.finish_prompt
       if @drafter
-        # Upstream sizes each draft from measured hit rates only for greedy requests; sampled ones (OpenCode sends
-        # temperature 0.7) drafted up to 7 tokens and stopped only below 35% confidence. The window learns hit rates
-        # per confidence bucket either way, and the length it picks depends on the drafter's own draws, so sampled
-        # output keeps its distribution. CITRON_DFLASH2_SAMPLED=fixed restores the fixed window.
-        #
-        # 2026-12-16: what the window and the rate switch learned carries over to the next request. Each started cold,
-        # so every reply began with 12 rounds of the fixed 35% cutoff and default costs, and with the switch timing
-        # plain steps again: thinking opened at ~90 tok/s and reached 100-110 only once both had warmed up. Both only
-        # choose how many tokens to draft and when to draft, so the output distribution is unchanged.
-        # CITRON_DFLASH2_PERSIST=0 starts each reply cold again.
+        # Schedule sampled proposals before drawing each candidate. Keep
+        # sampled learning separate so it does not change the greedy chooser.
+        # Fixed mode bypasses the adaptive estimator but retains its cutoff.
         persist = ENV['CITRON_DFLASH2_PERSIST'] != '0'
-        if sampling.greedy_throughout? || ENV.fetch('CITRON_DFLASH2_SAMPLED','adaptive') != 'fixed'
+        if sampling.greedy_throughout?
           adaptive = persist ? (@adaptive ||= DFlash2::AdaptiveWindow.new) : DFlash2::AdaptiveWindow.new
+        elsif ENV.fetch('CITRON_DFLASH2_SAMPLED','adaptive') != 'fixed'
+          adaptive = persist ? (@sampled_adaptive ||= DFlash2::CausalAdaptiveWindow.new) : DFlash2::CausalAdaptiveWindow.new
         end
         switch = persist ? (@rate_switch ||= DFlash2::RateSwitch.new) : nil
         rounds,emitted,proposed,accepted,elapsed = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,

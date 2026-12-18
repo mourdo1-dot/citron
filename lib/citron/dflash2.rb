@@ -65,11 +65,45 @@ module Citron
         end
       end
 
+      # Exact sampled scheduling. Decide whether to verify candidate i before
+      # consuming its draw: the actual q is knowable from the committed prefix
+      # and prior proposals. Never score later rows then retroactively keep i.
+      # A realized previous proposal may affect later decisions, not its own.
+      def begin_round
+        @selected = []
+        @survival = @expected = 1.0
+        @rate = @rounds >= 12 ? 1.0 / cost(0) : nil
+      end
+
+      def include_next?(confidence, cutoff)
+        if @rate
+          depth = @selected.size + 1
+          bin = bucket(confidence)
+          survival = @survival * (@hits[bin] + 6*confidence) / (@seen[bin] + 6)
+          expected = @expected + survival
+          rate = expected / cost(depth)
+          if rate < @rate
+            @shortened += 1 if confidence >= cutoff
+            return false
+          end
+          @survival, @expected, @rate = survival, expected, rate
+          @lengthened += 1 if confidence < cutoff
+        elsif confidence < cutoff
+          return false
+        end
+        @selected << confidence
+        true
+      end
+
       private
 
       def bucket(p) = [(p*8).to_i,7].min
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
+
+    # Keep a distinct scheduler identity for sampled requests across turns.
+    # AdaptiveWindow also exposes the safe route for existing API callers.
+    class CausalAdaptiveWindow < AdaptiveWindow; end
 
     # Chooses, between rounds, whether drafting or plain decoding emits more tokens per second on the
     # current text (code drafts well, prose often does not). Each choice uses only already committed
@@ -286,6 +320,11 @@ module Citron
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, history: nil, rate_switch: nil)
       rounds = emitted = proposed = accepted = 0
+      # In a sampled round, even the non-adaptive confidence cutoff makes
+      # block length a stopping time. Use sequential correction by default
+      # and for positive cutoff / variable width, even on an explicit
+      # BLOCK_VERIFY request. A truly fixed pre-draw width can still use it.
+      token_only = !sampling.greedy_throughout? && (!adaptive.nil? || confidence.positive?)
       stock_copy = ENV['CITRON_STOCK_COPY'] == '1' && sampling.greedy_throughout? && width == 8 &&
                    history && history.none?(&:negative?)
       if stock_copy
@@ -350,7 +389,7 @@ module Citron
           handle.flush_injection
           proposals = run.map { |id| [id, {id => 1.0}] }
           rows = v.verify([anchor]+run,minimum_keep:1)
-          good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+          good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng,token_only:token_only)
           v.commit(1+good,defer:true)
           handle.inject(pos,1+good,defer:true)
           seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-t0
@@ -383,7 +422,7 @@ module Citron
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
         rows = v.verify(block,minimum_keep:1)
-        good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+        good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng,token_only:token_only)
         if ENV['CITRON_DFLASH2_DEBUG']
           $stderr.puts format('dflash2 debug pos %d draft %s target %s good %d next %d',
                               pos,proposals.map(&:first).inspect,rows.map { |row| DFlash2.debug_top(row) }.inspect,good,next_id)
@@ -487,7 +526,16 @@ module Citron
       raw = handle.lattice(pos,anchor)
       predecessor = 0
       proposals = []
-      confidences = [] if adaptive
+      sampled = !sampling.greedy_throughout?
+      causal = adaptive && sampled
+      # Optional block verification needs a width fixed before any draw.
+      # Missing provenance (including an array reconstructed by a caller)
+      # conservatively uses sequential correction. Keep Array API intact.
+      if sampled && !adaptive && min_confidence.zero?
+        proposals.instance_variable_set(:@citron_fixed_width_proposals,width-1)
+      end
+      adaptive.begin_round if causal
+      confidences = [] if adaptive && !causal
       (width-1).times do |i|
         ids = raw.unpack('e16',offset:i*1088).map!(&:to_i)
         logits = raw.unpack('e16',offset:i*1088+64*(1+predecessor))
@@ -498,15 +546,20 @@ module Citron
         q = draft_distribution(ids,logits,sampling)
         if adaptive || min_confidence.positive?
           confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
-          break if !adaptive && confidence < min_confidence
-          confidences << confidence if adaptive
+          if causal
+            break unless adaptive.include_next?(confidence,min_confidence)
+          elsif adaptive
+            confidences << confidence
+          else
+            break if confidence < min_confidence
+          end
         end
         id = Sampling.draw(q,rng)
         predecessor = ids.index(id)
         proposals << [id,q]
         sampling = sampling.after_token(id)
       end
-      adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
+      adaptive && !causal ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from
@@ -520,10 +573,11 @@ module Citron
     # up for it. Same output distribution as token verification, never fewer tokens per round in expectation
     # (paper: 5-8 % faster). Greedy rounds keep token verification, so greedy text is unchanged.
     # CITRON_BLOCK_VERIFY=0 keeps token verification for sampled rounds too.
-    def self.accept(proposals,rows,sampling,rng)
+    def self.accept(proposals,rows,sampling,rng,token_only:false)
       # Off by default again 2026-12-16 (see CITRON_QPAIR in qwen4.rb): on only with CITRON_BLOCK_VERIFY=1 until
       # E:\Citron\copy-citron.ps1 clears it.
-      if sampling.temperature.positive? && ENV['CITRON_BLOCK_VERIFY'] == '1'
+      if !token_only && proposals.instance_variable_get(:@citron_fixed_width_proposals) == proposals.size &&
+         sampling.temperature.positive? && ENV['CITRON_BLOCK_VERIFY'] == '1'
         return accept_block(proposals,rows,sampling,rng)
       end
       proposals.each_with_index do |(id,q),i|
