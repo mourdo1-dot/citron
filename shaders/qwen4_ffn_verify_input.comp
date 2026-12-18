@@ -2,7 +2,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef CITRON_VERIFY_INPUT_2
+layout(local_size_x=64) in;
+#else
 layout(local_size_x=128) in;
+#endif
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,router,shared_router,logits,quantized,cols,width; } p;
 void main() {

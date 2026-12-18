@@ -105,12 +105,14 @@ build/qwen4_mix_q8.spv: shaders/qwen4_mix_q8.comp | build
 build/qwen4_norm_decode.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O -DSTREAM_TILES=16 $< -o $@
 
-VERIFY_FFN = qwen4_ffn_verify_input qwen4_ffn_plan qwen4_ffn_reuse_gate qwen4_ffn_verify_down
+VERIFY_FFN = qwen4_ffn_verify_input qwen4_ffn_verify_input2 qwen4_ffn_plan qwen4_ffn_reuse_gate qwen4_ffn_verify_down
 all: $(addprefix build/,$(addsuffix .spv,$(VERIFY_FFN)))
 all: build/qwen4_ffn_input.spv build/qwen4_ffn_gate.spv build/qwen4_ffn_down.spv
 
 build/qwen4_ffn_gate.spv: shaders/qwen4_gate_row.glsl shaders/qwen4_gate_select.glsl
 build/qwen4_ffn_plan.spv: shaders/qwen4_gate_select.glsl
+build/qwen4_ffn_verify_input2.spv: shaders/qwen4_ffn_verify_input.comp | build
+	glslc --target-env=vulkan1.3 -O -DCITRON_VERIFY_INPUT_2 $< -o $@
 build/qwen4_ffn_verify_down.spv: shaders/qwen4_ffn_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DVERIFY_POSITIONS $< -o $@
 

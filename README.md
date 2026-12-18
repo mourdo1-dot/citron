@@ -65,6 +65,20 @@ Set your client's OpenAI-compatible base URL to `http://127.0.0.1:8081/v1` and u
 
 The later [prefill-kernel A/B results](docs/windows-rdna4-tuning.md#wide-prefill-and-long-context-attention) cover two additional source commits. Keep old server cache files backed up when changing shader builds; the default compatibility check still applies.
 
+### Experimental width-2 verifier on RDNA4
+
+After rebuilding the shaders, set `$env:CITRON_VERIFY_INPUT2 = '1'` before
+launching Citron to use two active Wave32s instead of four waves (two masked)
+for the FFN router/quantization input dispatch at speculative width 2. Unset
+the variable to use the stock path. Other widths, weights, sampling, target
+verification and rollback are unchanged.
+
+On the RX 9060 XT 16 GB test system, scalar and verifier/rollback logit checks
+matched exactly. Final-turn decode in two local OpenCode asset reviews went
+from 91.6 to 100.7 tok/s and from 97.1 to 99.0 tok/s, respectively. Total job time
+went from 17.59 to 16.57 s in one comparison and from 15.64 to 16.29 s in reverse
+order. These are exploratory runs, not a guaranteed wall-clock improvement.
+
 ### Reproduce a comparison
 
 1. Keep the model shards, draft, driver, expert profile, context and batch fixed. Compare one change at a time; don't run two engines on the GPU at once.
