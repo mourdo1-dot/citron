@@ -144,10 +144,12 @@ module Citron
 
       def note(layer, experts)
         base = layer * 256
+        heat, seen = @heat, @seen
         experts.each do |expert|
           next unless expert < 256
-          @heat[base + expert] += 1 if base + expert < @heat.size
-          @seen[base + expert] += 1 if @seen
+          key = base + expert
+          heat[key] += 1 if key < heat.size
+          seen[key] = seen[key].to_i + 1 if seen
         end
       end
 
@@ -159,7 +161,7 @@ module Citron
 
       def remember(file, earlier)
         @learned_file, @earlier = file, earlier
-        @seen = Hash.new(0)
+        @seen = []
         @saved_at = clock
         at_exit { save_learned }
       end
@@ -168,7 +170,7 @@ module Citron
         return unless @learned_file && @seen && !@seen.empty?
         counts = Hash.new { |h, k| h[k] = Hash.new(0.0) }
         @earlier.each { |layer, h| h.each { |e, n| counts[layer][e] += n } }
-        @seen.each { |key, n| counts[key / 256][key % 256] += n }
+        @seen.each_with_index { |n, key| counts[key / 256][key % 256] += n if n }
         counts.each_value do |h|
           h.transform_values! { |n| n / 2 } while h.values.sum > LEARNED_CAP
         end
@@ -177,7 +179,7 @@ module Citron
           counts.keys.sort.each { |layer| counts[layer].keys.sort.each { |e| f.puts format('%d %d %.1f', layer, e, counts[layer][e]) } }
         end
         File.rename(tmp, @learned_file)
-        @earlier, @seen = counts, Hash.new(0)
+        @earlier, @seen = counts, []
         @saved_at = clock
       rescue SystemCallError => e
         warn "[citron] expert following: could not save #{@learned_file}: #{e.message}"
