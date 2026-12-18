@@ -801,7 +801,14 @@ module Citron
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        write = lambda do |data|
+          socket.write(data)
+        rescue Errno::EPIPE, Errno::ECONNRESET, Errno::ECONNABORTED, IOError
+          # Only failures of this response socket mean cancellation. Inference
+          # and cache/spill failures still go through their normal error path.
+          raise PromptCache::Cancelled
+        end
+        send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
           event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
@@ -816,19 +823,25 @@ module Citron
             send_event.call(base.merge(choices: [choice.merge(index: 0, finish_reason: nil)], prompt_progress: fields))
           end
         end
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        begin
+          reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        rescue PromptCache::Cancelled
+          raise
+        rescue MemoryPressure => e
+          send_event.call(error: {type: 'server_error', code: 'memory_guard', message: e.message})
+          write.call("data: [DONE]\n\n")
+          next
+        rescue StandardError => e
+          warn(e.is_a?(Compute::OutOfVram) ? "citron: #{e.message}" : "citron: #{e.full_message}")
+          send_event.call(error: {type: 'server_error', message: e.is_a?(Compute::OutOfVram) ? "Citron: #{e.message}" : 'Inference failed'})
+          write.call("data: [DONE]\n\n")
+          next
+        end
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-        socket.write("data: [DONE]\n\n")
-      rescue MemoryPressure => e
-        send_event.call(error: {type: 'server_error', code: 'memory_guard', message: e.message})
-        socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-        # Closing the browser stream unwinds the active GPU request.
-      rescue StandardError => e
-        warn(e.is_a?(Compute::OutOfVram) ? "citron: #{e.message}" : "citron: #{e.full_message}")
-        send_event.call(error: {type: 'server_error', message: e.is_a?(Compute::OutOfVram) ? "Citron: #{e.message}" : 'Inference failed'})
-        socket.write("data: [DONE]\n\n")
+        write.call("data: [DONE]\n\n")
+      rescue PromptCache::Cancelled
+        # Stop this streaming request without unloading a coherent graph.
       end
     end
 

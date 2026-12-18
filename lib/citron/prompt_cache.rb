@@ -66,6 +66,7 @@ module Citron
   # One resident sequence. The token history describes the KV actually written on
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
+    class Cancelled < StandardError; end
     SPACING = 8192
     PARK_LOSS = 2048
     # A parked conversation lends its start to another one when at least this many tokens are shared (copy_start).
@@ -340,6 +341,7 @@ module Citron
         # Turn boundaries where the next request will part from this one (Server#turn_stops); kept among the
         # last eight non-grid checkpoints.
         stop = [stop, *stops.select { |n| n > pos && n < stop }].min if stops && !stops.empty?
+        draft_prefill_from = pos if @drafter
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -355,6 +357,7 @@ module Citron
           end
         end
         checkpoint(stop, branch: stop == prefix_at)
+        draft_prefill_from = nil
       end
       if limit.zero?
         timings&.finish_prompt
@@ -365,9 +368,11 @@ module Citron
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
+      # A client can disconnect on the final prompt event. Queue features
+      # before calling it so the live target and drafter agree on position.
+      @drafter&.inject(boundary,1,defer:true)
       timings&.finish_prompt
       if @drafter
-        @drafter.inject(boundary,1,defer:true)
         # Upstream sizes each draft from measured hit rates only for greedy requests; sampled ones (OpenCode sends
         # temperature 0.7) drafted up to 7 tokens and stopped only below 35% confidence. The window learns hit rates
         # per confidence bucket either way, and the length it picks depends on the drafter's own draws, so sampled
@@ -405,6 +410,9 @@ module Citron
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
+    rescue Cancelled
+      preserve_after_disconnect(draft_prefill_from)
+      raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
       release_graph
@@ -412,6 +420,28 @@ module Citron
     end
 
     private
+
+    def preserve_after_disconnect(draft_prefill_from)
+      if draft_prefill_from
+        # The target can be ahead of the drafter, which may have discarded
+        # earlier rows in expectation of a complete sliding window. Restore
+        # both to the same fully captured checkpoint (or to the empty root).
+        pos = @checkpoints.keys.select { |n| n <= draft_prefill_from }.max || 0
+        target_state, draft_state = saved_state(@checkpoints[pos])
+        @target.rewind(pos,target_state)
+        @drafter.rewind(draft_state)
+        self.checkpoints = @checkpoints.select { |n,_| n <= pos }
+        @branches.delete_if { |n| n > pos }
+      else
+        # Decode yields only after target commit and queued feature injection.
+        # Complete that injection before another request can use the arenas.
+        @drafter&.flush_injection
+      end
+    rescue StandardError
+      # A cancellation must not hide a second, genuine recovery failure.
+      release_graph
+      raise
+    end
 
     def configuration_key(sampling)
       batch = @prefill_batch || Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
