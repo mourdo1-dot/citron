@@ -91,6 +91,14 @@ order. These are exploratory runs, not a guaranteed wall-clock improvement.
 
 Licensed as in the original repository. See [LICENSE](LICENSE).
 
+### Qwen4 prefill mixer barrier
+
+Eligible disjoint Q8 mixer dispatches share one Vulkan barrier by default.
+On the RX 9060 XT, fixed-output 90K and 130K tests measured about 0.5%
+faster prefill with identical output and cache state. Sampled OpenCode jobs
+did not show an overall speedup. Set `CITRON_PREFILL_MIXER_BARRIER=0` to
+restore the previous barrier behavior.
+
 ### Optional checkpoint thinning
 
 Windows still defaults to the existing 8 GiB prompt-cache budget, with

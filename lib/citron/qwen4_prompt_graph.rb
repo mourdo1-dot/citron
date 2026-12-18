@@ -167,6 +167,64 @@ module Citron
 
     private
 
+    # Join only the two exact Q8 mixer kernels, whose scalar stores touch
+    # columns 0..255 and 256..259, respectively, in each 260-word token row.
+    # The tail's existing compute barrier covers both; the launch geometry,
+    # buffer descriptors, arithmetic and dispatch order are unchanged.
+    def record_prompt_rows(ctx, previous, width, dispatches)
+      if width >= 64 && prefill_mixer_barrier_enabled?
+        dispatches = join_mixer_projections(width, dispatches)
+      end
+      super(ctx, previous, width, dispatches)
+    end
+
+    def prefill_mixer_barrier_enabled?
+      ENV.fetch('CITRON_PREFILL_MIXER_BARRIER', '1') == '1'
+    end
+
+    def join_mixer_projections(width, dispatches)
+      kernels = @prompt_kernels.invert
+      variants = @workspace_sources || {}
+      masks = @workspace_masks || {}
+      result = nil
+      dispatches.each_cons(2).with_index do |(bulk, tail), i|
+        bid, tid = bulk.first, tail.first
+        next unless independent_mixer_projections?(width, bulk, tail, kernels[variants.fetch(bid,bid)],
+                                                  kernels[variants.fetch(tid,tid)], masks[bid], masks[tid])
+        result ||= dispatches.dup
+        result[i] = bulk.dup
+        result[i][4] = :independent
+      end
+      result || dispatches
+    end
+
+    def independent_mixer_projections?(width, bulk, tail, bulk_info, tail_info, bulk_mask, tail_mask)
+      tile = case bulk_info&.first
+             when 'qwen4_small_wmma' then 64
+             when 'qwen4_dense_wmma' then 128
+             end
+      return false unless tile && tail_info&.first(2) == ['qwen4_projection_prompt', [40,0]]
+      return false unless width >= tile && (width % tile).zero? &&
+                          bulk[2,2] == [256/tile, width/tile] && tail[2,2] == [1, width/16]
+      return false if bulk[4] || tail[4] || bulk_mask != tail_mask
+
+      a,b = [bulk[1],tail[1]].map { |buf| buf.unpack('L16') }
+      return false unless a[3] == 8192 && a[9] == 260 &&
+                          a[5,4] == [0,0,0,0] && a[10..].all?(&:zero?)
+      return false unless b[10] == 256 && (0...16).all? { |i| i == 10 || a[i] == b[i] }
+
+      # These are relocated word offsets. Check each whole read allocation
+      # against the full output allocation, including Q8 padding and slack.
+      region = ->(addr, words) { [addr >> 30, addr & 0x3fff_ffff, (addr & 0x3fff_ffff) + words] }
+      dst = region.call(a[2], width*260)
+      return false if dst[0] > 1 || dst[2] > (1 << 30) || (a[4] >> 30) != 0
+      [[a[0], width*8192], [a[1], width*256*10], [a[4], 260*256/32*272]].all? do |addr, words|
+        read = region.call(addr, words)
+        read[0] <= 1 && read[2] <= (1 << 30) &&
+          (dst[0] != read[0] || dst[2] <= read[1] || read[2] <= dst[1])
+      end
+    end
+
     def prepare_loop_bridge(adapter,pass)
       entry = @bridge == 'workspace_entry'
       @bridge_data = {}
