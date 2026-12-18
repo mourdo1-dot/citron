@@ -147,7 +147,7 @@ build/qwen4_verify_delta_wave32_uniform4.spv: shaders/qwen4_delta_wave_verify.co
 	glslc --target-env=vulkan1.3 -DVERIFY_ROWS -DWAVE32_UNIFORM_HEAD -O $< -o $@
 
 build/qwen4_delta_commit_wave32.spv: shaders/qwen4_delta_wave_verify.comp | build
-	glslc --target-env=vulkan1.3 -DCOMMIT -O $< -o $@
+	glslc --target-env=vulkan1.3 -DCOMMIT -DWAVE32_STREAM_COMMIT -O $< -o $@
 
 build/qwen4_delta_prompt.spv build/qwen4_router_prompt.spv: build/%.spv: shaders/%.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

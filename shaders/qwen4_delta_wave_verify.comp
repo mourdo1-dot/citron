@@ -17,7 +17,7 @@ float reduce(vec4 x) {
 }
 void main() {
     uint lane=gl_LocalInvocationIndex%16, row=gl_WorkGroupID.x*2+gl_LocalInvocationIndex/16;
-#ifdef WAVE32_UNIFORM_HEAD
+#if defined(WAVE32_UNIFORM_HEAD) || defined(WAVE32_STREAM_COMMIT)
     // Each workgroup owns two adjacent rows. Every 64 groups share a head;
     // derive it from the group ID alone so address generation stays uniform.
     uint head=gl_WorkGroupID.x/64u, state=p.state+row*128+lane;
@@ -32,8 +32,13 @@ void main() {
 #endif
     // Dedicated eight-word verifier/commit ABI; no prefill range parameters.
     uint end=valid;
-    // Keep two tokens of keys, queries and coefficients live per lane.
+    // The commit path does not need speculative query outputs. On RDNA4
+    // stream one row at a time to reduce register lifetimes and duplicate loads.
+#ifdef WAVE32_STREAM_COMMIT
+    const uint CHUNK=1;
+#else
     const uint CHUNK=2;
+#endif
     for(uint group=0;group<end;group+=CHUNK) {
         vec4 keys0[CHUNK], keys1[CHUNK], coeff[CHUNK];
 #ifndef COMMIT

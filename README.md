@@ -109,7 +109,9 @@ lab measured a small reduction in verifier time. At width four, the
 optional uniform-address shader cut recurrent dispatch time about 2%
 (roughly 0.006 ms per verification) versus the original wave32 shader,
 without a material change in total verification time. Actual job throughput
-depends on speculative acceptance and workload.
+depends on speculative acceptance and workload. The one-row commit kernel
+reduced accepted-prefix commit latency by about 2–20% in paired microbenchmarks,
+depending on the accepted count. This is not a whole-chat speed claim.
 
 ### Optional checkpoint thinning
 
